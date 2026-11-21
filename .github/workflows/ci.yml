@@ -1,0 +1,25 @@
+name: Windows CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Run tests
+        run: node --test
+      - name: Verify the Windows ZIP installer
+        shell: pwsh
+        run: |
+          $build = .\scripts\build-release.ps1
+          $unpacked = Join-Path $env:RUNNER_TEMP 'antigravity-unpacked'
+          $installRoot = Join-Path $env:RUNNER_TEMP 'antigravity-install'
+          Expand-Archive -LiteralPath $build.Archive -DestinationPath $unpacked
+          & (Join-Path $unpacked 'install.ps1') -InstallRoot $installRoot -SkipShortcut

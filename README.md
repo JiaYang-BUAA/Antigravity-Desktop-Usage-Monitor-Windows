@@ -1,0 +1,58 @@
+# Antigravity Usage Monitor for Windows
+
+[![Download for Windows](https://img.shields.io/github/v/release/JiaYang-BUAA/Antigravity-Desktop-Usage-Monitor-Windows?label=Windows%20download)](https://github.com/JiaYang-BUAA/Antigravity-Desktop-Usage-Monitor-Windows/releases/latest)
+[![Windows CI](https://github.com/JiaYang-BUAA/Antigravity-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml/badge.svg)](https://github.com/JiaYang-BUAA/Antigravity-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml)
+
+在 Google Antigravity 桌面版的模型选择器右侧，直接看当前模型还剩多少订阅额度、这次对话用了多少 Token。点开监视栏可以查看额度重置、会话详情和历史图，并勾选常看的数字。
+
+Windows-only, unofficial quota and token monitor for the Google Antigravity desktop app.
+
+![Antigravity 模型选择器和右侧的折叠监视栏](docs/images/monitor-collapsed.png)
+
+<details>
+<summary>查看展开面板实拍</summary>
+
+<img src="docs/images/monitor-expanded.png" alt="展开面板显示本会话、本机用量和三组账户额度" width="550">
+
+</details>
+
+## 下载和安装
+
+需要 Windows、Antigravity 桌面版、PowerShell 7.4+ 和 Node.js 22.13+。已在 Antigravity 2.33.0 和 2.34.0 验证读数。
+
+1. 从 [最新 Release](https://github.com/JiaYang-BUAA/Antigravity-Desktop-Usage-Monitor-Windows/releases/latest) 下载 `antigravity-usage-monitor-windows-<版本>.zip` 并解压。
+2. 在解压目录打开 PowerShell 7，运行 `pwsh -NoProfile -File .\install.ps1`。安装器会在桌面创建 **Antigravity Usage Monitor** 快捷方式。
+3. 首次使用前，从系统托盘右键正常退出正在运行的 Antigravity。之后用新快捷方式一起启动应用和监视栏。
+
+安装目录为 `%LOCALAPPDATA%\Programs\AntigravityUsageMonitor\<版本>`。升级时运行新版安装器即可，勾选项和用量历史保存在独立目录。
+
+## 指标
+
+| 栏位 | 数据与口径 |
+| --- | --- |
+| 订阅额度 | 读取桌面版自己的额度接口。显示接口返回的每组额度及重置时间，包括 Gemini、Claude/GPT 和 Gemini 4 Argon 独立额度。遇到未识别的模型仍可从展开栏查看各组。 |
+| 方案和 AI 点数 | 显示当前 Google AI 方案。收到明确的 AI 点数余额时才显示该读数。 |
+| 本会话 | 当前会话的累计 Token、上次完成回答的 Token、总缓存命中率和上次回答缓存命中率。输入 Token 包含未缓存输入和缓存读取。回合以用户输入和最终完成的回复为界。 |
+| 执行与压缩 | 执行总耗时累加有起止记录的回合，只有日志时间戳时显示约数。压缩次数只计明确记录的上下文压缩事件。 |
+| 本机 Token | 今日、最近七个自然日、全部可读取会话日志的合计。覆盖范围是这台电脑的本地记录。 |
+| 用量历史 | 可切换今日、7 天和 30 天，按本地日志显示 Token，按成功采样记录显示额度。空白表示该时段缺少读数。额度采样按账户标识隔离。 |
+| 显示设置 | 可勾选折叠指标并按勾选顺序排列，可切换极简模式、中英文、倒计时和 30/60 秒刷新频率。 |
+
+订阅额度取自 Antigravity，会话 Token 按本机日志汇总。当前的会话读数来自 Antigravity 写入本地的摘要和日志，部分历史或回合可能延后写入。
+
+## 数据与诊断
+
+监视器连接本机 Antigravity 进程持有的回环端口。新版通过桌面窗口现有的额度服务读数，旧版通过随包证书验证的本机语言服务器读数。监视器将配置、额度快照历史和本机作用域内的账户哈希保存到 `%LOCALAPPDATA%\AntigravityUsageMonitor`。运行时无需单独设置 API Key。
+
+专用快捷方式通过 Electron 的本机调试端口挂载界面，监听范围限定为本机回环地址。其他本机进程仍可访问该端口。退出 Antigravity 时端口关闭，下次可用官方图标以常规方式启动。
+
+```powershell
+node --test
+pwsh -NoProfile -File .\scripts\build-release.ps1
+node src/monitor.mjs --probe
+pwsh -NoProfile -File .\scripts\launch.ps1 -Console
+```
+
+`--probe` 输出当前桌面版的额度和本机用量汇总。新版 Antigravity 需从专用快捷方式启动后再运行诊断。如果命令行启用了 Node.js 环境代理，将 `127.0.0.1` 加入该终端的 `NO_PROXY`。诊断和后台日志不包含会话正文、账号邮箱或认证令牌。
+
+由 [@JiaYang-BUAA](https://github.com/JiaYang-BUAA) 维护。同系列项目 [Codex Usage Monitor for Windows](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)。本项目使用 [MIT 许可](LICENSE)。

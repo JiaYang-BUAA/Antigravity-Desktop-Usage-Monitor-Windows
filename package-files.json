@@ -1,0 +1,19 @@
+[
+  "LICENSE",
+  "README.md",
+  "package.json",
+  "package-files.json",
+  "install.ps1",
+  "assets/monitor.js",
+  "assets/placement.js",
+  "docs/images/monitor-collapsed.png",
+  "docs/images/monitor-expanded.png",
+  "scripts/launch.ps1",
+  "scripts/launch-hidden.vbs",
+  "src/cdp.mjs",
+  "src/monitor.mjs",
+  "src/quota.mjs",
+  "src/renderer-quota.mjs",
+  "src/sessions.mjs",
+  "src/state.mjs"
+]
