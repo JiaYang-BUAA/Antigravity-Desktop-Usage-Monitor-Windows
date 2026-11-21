@@ -4,12 +4,16 @@
   const key = "__antigravityUsageMonitor";
   if (window[key]) return;
   const settingsKey = "antigravity-usage-monitor.settings.1";
-  const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, selected: ["weekRemaining", "totalTokens"]};
+  const textTones = ["lighter", "default", "darker"];
+  const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", selected: ["weekRemaining", "totalTokens"]};
 
   const labels = {
     monitor: ["Antigravity 用量", "Antigravity Usage"], close: ["关闭", "Close"],
     overview: ["用量", "Usage"], history: ["历史", "History"], settings: ["设置", "Settings"],
     session: ["本会话", "This conversation"], quotas: ["账户额度", "Account limits"], local: ["本机用量", "Recorded on this PC"],
+    accountActivity: ["账号动态", "Account activity"], originalPost: ["查看原帖", "View post"], viewProfile: ["查看主页", "View profile"],
+    activityUnavailable: ["暂时无法读取动态", "Activity unavailable"], activityStale: ["显示上次动态", "Showing cached post"],
+    machineTranslation: ["机器翻译", "Machine translation"],
     totalTokens: ["会话累计 Token", "Session tokens"], lastTokens: ["上次回答 Token", "Last reply tokens"],
     cacheRate: ["总缓存命中率", "Session cache hit rate"], lastCacheRate: ["上次回答缓存命中率", "Last reply cache hit rate"],
     executionMs: ["执行总耗时", "Execution time"], compactions: ["上下文压缩", "Context compactions"],
@@ -23,6 +27,8 @@
     noMetrics: ["显示用量", "Show usage"], selected: ["勾选后按顺序显示在折叠栏", "Checked metrics appear in selection order"],
     minimal: ["极简模式", "Minimal mode"], countdown: ["刷新倒计时表盘", "Refresh countdown dial"],
     interval: ["额度刷新频率", "Quota refresh interval"], language: ["界面语言", "Language"],
+    textTone: ["监视栏文字深浅", "Bar text contrast"],
+    lighter: ["较浅", "Subtle"], default: ["默认", "Default"], darker: ["较深", "High contrast"],
     period: ["统计时段", "Date range"], dayRange: ["今日", "Today"], weekRange: ["近 7 天", "Last 7 days"], monthRange: ["近 30 天", "Last 30 days"],
     tokens: ["Token 用量", "Token usage"], remaining: ["额度剩余趋势", "Remaining quota trend"],
     noHistory: ["这个时段还没有采集记录", "No samples in this date range"], data: ["查看数据", "View data"],
@@ -58,12 +64,14 @@
     "button,select,input { font:inherit; color:inherit; }",
     "button,select { background:var(--surface); border:1px solid var(--edge); border-radius:var(--radius-lg,8px); cursor:pointer; }",
     "button:hover,select:hover { background:var(--hover); }",
-    "button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--gray); outline-offset:2px; }",
-    ".trigger { display:flex; align-items:center; justify-content:flex-start; min-height:28px; max-width:100%; gap:5px; padding:2px 7px; color:color-mix(in srgb,var(--quiet) 85%,var(--gray)); font-size:12px; line-height:16px; text-align:start; border-radius:9999px; border-color:transparent; background:transparent; }",
+    "button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid var(--gray); outline-offset:2px; }",
+    ".trigger { --trigger-text:color-mix(in srgb,var(--quiet) 85%,var(--gray)); display:flex; align-items:center; justify-content:flex-start; min-height:28px; max-width:100%; gap:5px; padding:2px 7px; color:var(--trigger-text); font-size:12px; line-height:16px; text-align:start; border-radius:9999px; border-color:transparent; background:transparent; }",
+    '.trigger[data-text-tone="lighter"] { color:color-mix(in srgb,var(--trigger-text) 92%,var(--background,var(--bg))); }',
+    '.trigger[data-text-tone="darker"] { color:color-mix(in srgb,var(--trigger-text) 58%,var(--ink)); }',
     ".trigger[aria-expanded=true] { background:var(--hover); }",
     ".items { display:flex; flex-wrap:wrap; gap:2px 8px; justify-content:flex-end; min-width:0; }",
     ".item { display:inline-flex; align-items:baseline; gap:4px; white-space:nowrap; }",
-    ".item+.item::before { content:'·'; color:var(--quiet); margin-right:1px; }",
+    ".item+.item::before { content:'·'; margin-right:1px; }",
     ".item strong { font-weight:var(--regular); }",
     ":host([data-inline]) .trigger { height:28px; padding-inline:7px; overflow:hidden; }",
     ":host([data-inline]) .items { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }",
@@ -96,6 +104,9 @@
     ".option input { width:14px; height:14px; flex:0 0 14px; margin:0 2px 0 0; cursor:pointer; }",
     ".state,.muted,.caption { color:var(--quiet); font-size:11.5px; font-weight:var(--regular); }",
     ".state.synced { color:var(--ok); } .state.stale { color:var(--caution); }",
+    ".activity-text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:8; overflow:hidden; overflow-wrap:anywhere; font-size:12px; margin:6px 0; }",
+    ".activity-footer { flex-wrap:wrap; margin-top:4px; }",
+    ".activity-footer a { color:var(--gray); text-underline-offset:2px; }",
     ".row:has(.time-values) .option { flex:none; }",
     ".time-values { display:flex; justify-content:flex-end; flex-wrap:wrap; align-items:baseline; gap:1px 5px; min-width:0; }",
     ".timestamp { color:var(--quiet); font-size:10.5px; font-weight:var(--regular); }",
@@ -166,6 +177,7 @@
       minimal: value.minimal === true,
       countdown: value.countdown === true,
       refreshSeconds: value.refreshSeconds === 30 ? 30 : 60,
+      textTone: textTones.includes(value.textTone) ? value.textTone : defaults.textTone,
       selected: Array.isArray(value.selected)
         ? [...new Set(value.selected.filter(id => typeof id === "string" && id.length <= 180))].slice(0, 14)
         : [...defaults.selected],
@@ -401,6 +413,36 @@
       (warning ? " · " + warning : ""));
   }
 
+  function renderActivity() {
+    const activity = snapshot.activity;
+    const status = activity?.status === "stale" ? "activityStale"
+      : activity?.status === "unavailable" ? "activityUnavailable" : "syncing";
+    const card = section(t("accountActivity"),
+      activity?.status === "ready" ? null : element("span", "state", t(status)));
+    card.append(element("p", "subhead", "Varun Mohan · @_mohansolo"));
+
+    const post = /^\d{10,22}$/.test(activity?.post?.id) ? activity.post : null;
+    const footer = element("div", "line muted activity-footer");
+    const link = element("a", "", t(post ? "originalPost" : "viewProfile"));
+    link.href = "https://x.com/_mohansolo" + (post ? "/status/" + post.id : "");
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.dataset.activityLink = "";
+    if (post) {
+      const translated = settings.language === "zh" && post.textZh;
+      card.append(element("p", "activity-text", translated || post.text));
+      const stamp = element("time", "", time(post.postedAt));
+      stamp.dateTime = new Date(post.postedAt).toISOString();
+      const meta = element("span");
+      meta.append(stamp);
+      if (translated) meta.append(" · " + t("machineTranslation"));
+      footer.append(meta);
+    }
+    footer.append(link);
+    card.append(footer);
+    return card;
+  }
+
   function renderOverview() {
     const columns = element("div", "columns");
     const stack = element("div", "stack");
@@ -410,7 +452,7 @@
     sessionCard.append(...sessionMetrics().map(entry => row(entry)));
     const localCard = section(t("local"));
     localCard.append(...localMetrics().map(entry => row(entry)));
-    stack.append(sessionCard, localCard);
+    stack.append(sessionCard, localCard, renderActivity());
 
     const state = snapshot.quota?.readAt ? (snapshot.quota.stale ? "stale" : "synced") :
       (snapshot.quota?.stale || snapshot.quota?.error ? "unavailable" : "syncing");
@@ -479,6 +521,7 @@
     controls.append(
       configField(t("language"), configSelect("language", [["zh", "简体中文"], ["en", "English"]], settings.language)),
       configField(t("interval"), configSelect("refreshSeconds", [[30, "30 " + t("seconds")], [60, "60 " + t("seconds")]], settings.refreshSeconds)),
+      configField(t("textTone"), configSelect("textTone", textTones.map(tone => [tone, t(tone)]), settings.textTone)),
       configField(t("minimal"), configCheckbox("minimal")),
       configField(t("countdown"), configCheckbox("countdown")),
     );
@@ -696,6 +739,7 @@
   function render(force = false) {
     if (!host.isConnected) return;
     syncTheme();
+    trigger.dataset.textTone = settings.textTone;
     renderSummary();
     trigger.setAttribute("aria-expanded", String(opened));
     if (!opened) {
@@ -709,14 +753,15 @@
       tab.setAttribute("aria-pressed", String(tab.dataset.tab === activeTab));
     }
 
-    const keyData = activeTab === "overview" ? [snapshot.quota, snapshot.session, snapshot.model, snapshot.activePool, snapshot.totals]
+    const keyData = activeTab === "overview" ? [snapshot.quota, snapshot.session, snapshot.model, snapshot.activePool, snapshot.totals, snapshot.activity]
       : activeTab === "history" ? [snapshot.history, snapshot.quotaHistory, groups().map(group => [group.id, group.buckets.map(bucket => bucket.id)])]
       : null;
     const signature = JSON.stringify([activeTab, settings, rangeDays, chartBucket, theme.hasAttribute("data-dark"), keyData]);
     if (force || signature !== lastBody) {
       const focus = shadow.activeElement;
-      const focusField = ["metric", "setting", "range"].find(name => focus?.dataset[name] != null);
-      const focusValue = focusField ? focus.dataset[focusField] : null;
+      const focusField = ["metric", "setting", "range", "activity-link"].find(name =>
+        focus?.hasAttribute("data-" + name));
+      const focusValue = focusField ? focus.getAttribute("data-" + focusField) : null;
       const details = new Set([...body.querySelectorAll("details[open]")].map(item => item.dataset.detail));
       const scrolled = panel.scrollTop;
       body.replaceChildren();
@@ -726,7 +771,7 @@
       for (const item of body.querySelectorAll("details")) item.open = details.has(item.dataset.detail);
       if (focusField) {
         [...body.querySelectorAll("[data-" + focusField + "]")]
-          .find(item => item.dataset[focusField] === focusValue)?.focus({preventScroll:true});
+          .find(item => item.getAttribute("data-" + focusField) === focusValue)?.focus({preventScroll:true});
       }
       panel.scrollTop = scrolled;
       lastBody = signature;

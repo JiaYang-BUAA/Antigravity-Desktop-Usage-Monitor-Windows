@@ -7,6 +7,7 @@ import { locateDesktopPorts, selectQuotaGroup } from './quota.mjs';
 import { readDesktopQuota } from './renderer-quota.mjs';
 import { SessionStore } from './sessions.mjs';
 import { addQuotaSample, loadState, saveState } from './state.mjs';
+import { readMohanActivity, translateMohanPost } from './activity.mjs';
 
 const stateDir = join(process.env.LOCALAPPDATA, 'AntigravityUsageMonitor');
 const assets = new URL('../assets/', import.meta.url);
@@ -55,6 +56,9 @@ async function monitor() {
   const sessions = new Map();
   let quota = null;
   let quotaHistory = [];
+  let activity = { status: 'syncing' };
+  let nextActivityAt = 0;
+  let activityTask;
   let hubPorts = [];
   let nextQuotaAt = 0;
   let nextLogScanAt = 0;
@@ -106,6 +110,25 @@ async function monitor() {
     lastSave = serialized;
   }
 
+  async function refreshActivity() {
+    try {
+      const post = await readMohanActivity();
+      if (activity.post?.postedAt > post.postedAt) {
+        activity = { ...activity, status: 'stale' };
+      } else {
+        if (activity.post?.id === post.id && activity.post.text === post.text) {
+          post.textZh = activity.post.textZh;
+        }
+        activity = { status: 'ready', post };
+        post.textZh ??= await translateMohanPost(post.text).catch(() => null);
+      }
+    } catch {
+      activity = { ...activity, status: activity.post ? 'stale' : 'unavailable' };
+    } finally {
+      nextActivityAt = Date.now() + 5 * 60 * 1000;
+    }
+  }
+
   async function cyclePage(target) {
     let session = sessions.get(target.id);
     if (session && session.origin !== new URL(target.url).origin) {
@@ -141,6 +164,7 @@ async function monitor() {
       const snapshot = {
         quota: { ...(quota ?? { groups: [], readAt: null, stale: false }), nextAt: nextQuotaAt },
         quotaHistory,
+        activity,
         ...local,
         model,
         activePool,
@@ -168,6 +192,9 @@ async function monitor() {
     while (!stopped && healthyProcess(appPid)) {
       if (!quotaTask && Date.now() >= nextQuotaAt) {
         quotaTask = refreshQuota().finally(() => { quotaTask = null; });
+      }
+      if (!activityTask && Date.now() >= nextActivityAt) {
+        activityTask = refreshActivity().finally(() => { activityTask = null; });
       }
       const [, targets] = await Promise.all([
         (async () => {
@@ -202,7 +229,7 @@ async function monitor() {
       await session.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {});
       session.close();
     }
-    await quotaTask;
+    await Promise.all([quotaTask, activityTask]);
     await save();
   }
 }

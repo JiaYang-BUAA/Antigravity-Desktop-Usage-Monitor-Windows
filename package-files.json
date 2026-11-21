@@ -10,6 +10,7 @@
   "docs/images/monitor-expanded.png",
   "scripts/launch.ps1",
   "scripts/launch-hidden.vbs",
+  "src/activity.mjs",
   "src/cdp.mjs",
   "src/monitor.mjs",
   "src/quota.mjs",
