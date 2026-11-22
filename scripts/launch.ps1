@@ -4,6 +4,65 @@ param([string]$AntigravityExe, [switch]$Console)
 
 $ErrorActionPreference = 'Stop'
 $state = Join-Path $env:LOCALAPPDATA 'AntigravityUsageMonitor'
+
+function Get-StagedLauncher {
+    $installed = Split-Path -Parent $PSScriptRoot
+    $current = Split-Path -Leaf $installed
+    if ($current -notmatch '^\d+\.\d+\.\d+$') { return }
+    $root = Split-Path -Parent $installed
+    $activeFile = Join-Path $root '.active-version'
+    $active = if (Test-Path -LiteralPath $activeFile -PathType Leaf) {
+        (Get-Content -LiteralPath $activeFile -Raw).Trim()
+    }
+    $stateFile = Join-Path $state 'monitor.json'
+    $automatic = $true
+    if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+        try {
+            $data = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+            $automatic = $data.settings.autoUpdate -ne $false
+        } catch { $automatic = $false }
+    }
+    $candidates = Get-ChildItem -LiteralPath $root -Directory |
+        Where-Object {
+            $_.Name -match '^\d+\.\d+\.\d+$' -and [version]$_.Name -gt [version]$current -and
+            ($automatic -or $_.Name -eq $active) -and
+            !(($_.Attributes) -band [IO.FileAttributes]::ReparsePoint)
+        } |
+        Sort-Object { [version]$_.Name } -Descending
+    foreach ($candidate in $candidates) {
+        $marker = Join-Path $candidate.FullName '.update-ready'
+        $launcher = Join-Path $candidate.FullName 'scripts\launch.ps1'
+        $runtime = Join-Path $candidate.FullName 'src\monitor.mjs'
+        if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
+            (Get-Content -LiteralPath $marker -Raw).Trim() -eq $candidate.Name -and
+            (Test-Path -LiteralPath $launcher -PathType Leaf) -and
+            (Test-Path -LiteralPath $runtime -PathType Leaf)) {
+            return $launcher
+        }
+    }
+}
+
+function Save-ActiveUpdateVersion {
+    $installed = Split-Path -Parent $PSScriptRoot
+    $version = Split-Path -Leaf $installed
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { return }
+    $marker = Join-Path $installed '.update-ready'
+    if (!(Test-Path -LiteralPath $marker -PathType Leaf) -or
+        (Get-Content -LiteralPath $marker -Raw).Trim() -ne $version) { return }
+    $activeFile = Join-Path (Split-Path -Parent $installed) '.active-version'
+    $temporary = "$activeFile.$PID.tmp"
+    [IO.File]::WriteAllText($temporary, $version)
+    [IO.File]::Move($temporary, $activeFile, $true)
+}
+
+$stagedLauncher = $null
+try { $stagedLauncher = Get-StagedLauncher }
+catch { Write-Verbose 'Could not read staged updates. Using the installed launcher.' }
+if ($stagedLauncher) {
+    & $stagedLauncher @PSBoundParameters
+    return
+}
+
 $mutex = [System.Threading.Mutex]::new($false, 'Local\AntigravityUsageMonitor-0')
 $ownsMutex = $false
 
@@ -82,12 +141,16 @@ try {
     } while ([datetime]::UtcNow -lt $deadline)
     if (!$port) { throw '未找到当前 Antigravity 主进程持有的本机调试端口。' }
 
+    try { Save-ActiveUpdateVersion }
+    catch { Write-Verbose 'Could not remember the active update version.' }
     New-Item -ItemType Directory -Path $state -Force | Out-Null
     $entry = Join-Path $PSScriptRoot '..\src\monitor.mjs'
     $log = Join-Path $state 'monitor.log'
     $previousNoProxy = $env:NO_PROXY
+    $previousUpdaterShell = $env:ANTIGRAVITY_MONITOR_PWSH
     try {
         $env:NO_PROXY = (@('127.0.0.1', $previousNoProxy) | Where-Object { $_ }) -join ','
+        $env:ANTIGRAVITY_MONITOR_PWSH = [Environment]::ProcessPath
         if ($Console) {
             & $node --no-warnings $entry "--port=$port" "--app-pid=$appId"
         } else {
@@ -96,6 +159,7 @@ try {
         if ($LASTEXITCODE) { throw "监视器已退出。诊断记录位于 $log" }
     } finally {
         $env:NO_PROXY = $previousNoProxy
+        $env:ANTIGRAVITY_MONITOR_PWSH = $previousUpdaterShell
     }
 }
 catch {

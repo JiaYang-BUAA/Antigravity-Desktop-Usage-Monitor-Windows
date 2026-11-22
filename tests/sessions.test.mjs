@@ -77,6 +77,7 @@ test("counts gross tokens and cache, retains a finished turn during generation, 
   assert.equal(observed.session.compactions, 1);
   assert.deepEqual(observed.totals, { today: 330, week: 330, all: 330 });
   assert.deepEqual(observed.history, [{ time: epoch - 60 * minute, total: 330 }]);
+  assert.deepEqual(observed.stats, [{ time: epoch - 60 * minute, total: 330, input: 40, cache: 270, output: 20 }]);
 
   logs.push(reply(7, -2, { completed_at: time(-1) }));
   await transcript(root, "a", logs);
@@ -115,6 +116,27 @@ test("uses only one transcript per conversation, deduplicates parent history, an
   assert.equal(current.session.partial, true);
   assert.deepEqual(current.totals, { today: 15, week: 15, all: 120 });
   assert.equal(current.history.reduce((count, bucket) => count + bucket.total, 0), 120);
+  assert.deepEqual(current.stats, [{ time: epoch - 60 * minute, total: 15, input: 10, cache: null, output: 5 }]);
+});
+
+test("statistics keep known cache inputs and distinguish unknown counters from recorded zero", async t => {
+  const { root, store } = await fixture(t);
+  await transcript(root, "a", [
+    reply(0, -128, { input_tokens: undefined, cache_read_tokens: undefined, output_tokens: undefined }),
+    reply(1, -62, { input_tokens: 0, cache_read_tokens: 0, output_tokens: 0 }),
+    reply(2, -3, { output_tokens: undefined }),
+  ]);
+  await store.refresh();
+  const { history, stats } = store.snapshot("a", epoch);
+  assert.deepEqual(stats, [
+    { time: epoch - 180 * minute, total: null, input: null, cache: null, output: null },
+    { time: epoch - 120 * minute, total: 0, input: 0, cache: 0, output: 0 },
+    { time: epoch - 60 * minute, total: 100, input: 10, cache: 90, output: null },
+  ]);
+  assert.deepEqual(history, [
+    { time: epoch - 120 * minute, total: 0 },
+    { time: epoch - 60 * minute, total: 100 },
+  ]);
 });
 
 test("preserves the latest answer when the summary sees a queued turn before the mirror", async t => {
@@ -146,5 +168,6 @@ test("an empty profile leaves metrics unavailable", async t => {
     session: null,
     totals: { today: null, week: null, all: null },
     history: [],
+    stats: [],
   });
 });

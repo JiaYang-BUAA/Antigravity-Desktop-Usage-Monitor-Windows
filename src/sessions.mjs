@@ -225,15 +225,22 @@ function accumulate(dayTotals, hourTotals, byId, summaries) {
     }
     for (const step of steps) {
       const { input, cache, output, at } = step;
-      if (input === null && cache === null && output === null) continue;
+      const hasCounts = input !== null || cache !== null || output !== null;
+      if (!hasCounts && !(step.type === "PLANNER_RESPONSE" && step.done)) continue;
       if (ancestorSteps.has(stableStepKey(step))) continue;
       const count = (input ?? 0) + (cache ?? 0) + (output ?? 0);
-      total = (total ?? 0) + count;
+      if (hasCounts) total = (total ?? 0) + count;
       if (at === null) continue;
       const day = localMidnight(at);
       const hour = localHour(at);
-      dayTotals.set(day, (dayTotals.get(day) ?? 0) + count);
-      hourTotals.set(hour, (hourTotals.get(hour) ?? 0) + count);
+      if (hasCounts) dayTotals.set(day, (dayTotals.get(day) ?? 0) + count);
+      const bucket = hourTotals.get(hour) ?? { total: null, input: 0, cache: 0, output: 0 };
+      if (hasCounts) bucket.total = (bucket.total ?? 0) + count;
+      // A missing field makes that component unknown for the hour, without discarding known counts.
+      for (const field of ["input", "cache", "output"]) {
+        bucket[field] = step[field] === null || bucket[field] === null ? null : bucket[field] + step[field];
+      }
+      hourTotals.set(hour, bucket);
     }
   }
   return total;
@@ -312,6 +319,9 @@ export class SessionStore {
     const startOfHistory = localMidnight(now, 29);
     const currentHour = localHour(now);
     const days = [...this.#dayTotals].filter(([day]) => day >= startOfWeek && day <= today);
+    const hours = [...this.#hourTotals]
+      .filter(([time]) => time >= startOfHistory && time <= currentHour)
+      .sort(([a], [b]) => a - b);
     return {
       session: record ? summarizeSession(record.steps, summary, record.truncated) : null,
       totals: {
@@ -319,10 +329,10 @@ export class SessionStore {
         week: days.length ? days.reduce((total, [, value]) => total + value, 0) : null,
         all: this.#all,
       },
-      history: [...this.#hourTotals]
-        .filter(([time]) => time >= startOfHistory && time <= currentHour)
-        .sort(([a], [b]) => a - b)
-        .map(([time, total]) => ({ time, total })),
+      history: hours.filter(([, bucket]) => bucket.total !== null)
+        .map(([time, { total }]) => ({ time, total })),
+      stats: hours.filter(([time]) => time >= startOfWeek)
+        .map(([time, bucket]) => ({ time, ...bucket })),
     };
   }
 }

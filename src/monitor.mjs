@@ -1,7 +1,10 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { listPages, PageSession } from './cdp.mjs';
 import { locateDesktopPorts, selectQuotaGroup } from './quota.mjs';
 import { readDesktopQuota } from './renderer-quota.mjs';
@@ -11,6 +14,8 @@ import { readMohanActivity, translateMohanPost } from './activity.mjs';
 
 const stateDir = join(process.env.LOCALAPPDATA, 'AntigravityUsageMonitor');
 const assets = new URL('../assets/', import.meta.url);
+const packageFile = new URL('../package.json', import.meta.url);
+const execFileAsync = promisify(execFile);
 const args = new Map(process.argv.slice(2).map(arg => arg.split('=')));
 const debugPort = Number(args.get('--port'));
 const appPid = Number(args.get('--app-pid')) || undefined;
@@ -47,11 +52,17 @@ async function monitor() {
     throw new Error('Launch the monitor via scripts/launch.ps1');
   }
 
-  const [uiScript, placement, data] = await Promise.all([
+  const [uiScript, placement, data, packageText] = await Promise.all([
     readFile(new URL('monitor.js', assets), 'utf8'),
     readFile(new URL('placement.js', assets), 'utf8'),
     loadState(stateDir),
+    readFile(packageFile, 'utf8'),
   ]);
+  const { version } = JSON.parse(packageText);
+  const installDirectory = dirname(fileURLToPath(packageFile));
+  const updaterShell = process.env.ANTIGRAVITY_MONITOR_PWSH;
+  const canUpdate = Boolean(updaterShell && basename(installDirectory) === version);
+  const updateAbort = new AbortController();
   const revision = createHash('sha256').update(uiScript).update(placement).digest('hex');
   const sessions = new Map();
   let quota = null;
@@ -59,6 +70,9 @@ async function monitor() {
   let activity = { status: 'syncing' };
   let nextActivityAt = 0;
   let activityTask;
+  let appUpdate = null;
+  let nextUpdateAt = Date.now() + 5000;
+  let updateTask;
   let hubPorts = [];
   let nextQuotaAt = 0;
   let nextLogScanAt = 0;
@@ -129,6 +143,21 @@ async function monitor() {
     }
   }
 
+  async function refreshUpdate() {
+    try {
+      const { stdout } = await execFileAsync(updaterShell, [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        fileURLToPath(new URL('../scripts/update.ps1', import.meta.url)),
+        '-InstallRoot', dirname(installDirectory), '-CurrentVersion', version,
+      ], { windowsHide: true, timeout: 60_000, maxBuffer: 16_384, signal: updateAbort.signal });
+      appUpdate = JSON.parse(stdout);
+    } catch {
+      if (appUpdate?.status !== 'ready') appUpdate = { status: 'unavailable' };
+    } finally {
+      nextUpdateAt = Date.now() + 60 * 60 * 1000;
+    }
+  }
+
   async function cyclePage(target) {
     let session = sessions.get(target.id);
     if (session && session.origin !== new URL(target.url).origin) {
@@ -162,6 +191,8 @@ async function monitor() {
       const selected = selectQuotaGroup(quota?.groups ?? [], model);
       const activePool = typeof selected === 'string' ? selected : selected?.id ?? null;
       const snapshot = {
+        version,
+        appUpdate,
         quota: { ...(quota ?? { groups: [], readAt: null, stale: false }), nextAt: nextQuotaAt },
         quotaHistory,
         activity,
@@ -196,6 +227,10 @@ async function monitor() {
       if (!activityTask && Date.now() >= nextActivityAt) {
         activityTask = refreshActivity().finally(() => { activityTask = null; });
       }
+      if (data.settings?.autoUpdate === false) nextUpdateAt = 0;
+      else if (canUpdate && !updateTask && Date.now() >= nextUpdateAt) {
+        updateTask = refreshUpdate().finally(() => { updateTask = null; });
+      }
       const [, targets] = await Promise.all([
         (async () => {
           if (Date.now() < nextLogScanAt) return;
@@ -225,11 +260,12 @@ async function monitor() {
       await sleep(1500);
     }
   } finally {
+    updateAbort.abort();
     for (const session of sessions.values()) {
       await session.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {});
       session.close();
     }
-    await Promise.all([quotaTask, activityTask]);
+    await Promise.all([quotaTask, activityTask, updateTask]);
     await save();
   }
 }

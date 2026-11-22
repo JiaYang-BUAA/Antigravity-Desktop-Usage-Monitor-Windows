@@ -10,6 +10,7 @@
   "docs/images/monitor-expanded.png",
   "scripts/launch.ps1",
   "scripts/launch-hidden.vbs",
+  "scripts/update.ps1",
   "src/activity.mjs",
   "src/cdp.mjs",
   "src/monitor.mjs",

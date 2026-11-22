@@ -5,11 +5,11 @@
   if (window[key]) return;
   const settingsKey = "antigravity-usage-monitor.settings.1";
   const textTones = ["lighter", "default", "darker"];
-  const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", selected: ["weekRemaining", "totalTokens"]};
+  const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", autoUpdate: true, selected: ["weekRemaining", "totalTokens"]};
 
   const labels = {
     monitor: ["Antigravity 用量", "Antigravity Usage"], close: ["关闭", "Close"],
-    overview: ["用量", "Usage"], history: ["历史", "History"], settings: ["设置", "Settings"],
+    overview: ["用量", "Usage"], history: ["统计", "Stats"], settings: ["设置", "Settings"],
     session: ["本会话", "This conversation"], quotas: ["账户额度", "Account limits"], local: ["本机用量", "Recorded on this PC"],
     accountActivity: ["账号动态", "Account activity"], originalPost: ["查看原帖", "View post"], viewProfile: ["查看主页", "View profile"],
     activityUnavailable: ["暂时无法读取动态", "Activity unavailable"], activityStale: ["显示上次动态", "Showing cached post"],
@@ -29,8 +29,21 @@
     interval: ["额度刷新频率", "Quota refresh interval"], language: ["界面语言", "Language"],
     textTone: ["监视栏文字深浅", "Bar text contrast"],
     lighter: ["较浅", "Subtle"], default: ["默认", "Default"], darker: ["较深", "High contrast"],
+    autoUpdate: ["自动更新", "Automatic updates"],
+    updateChecked: ["已检查 GitHub 更新", "Checked GitHub for updates"],
+    updateReady: ["更新已下载，下次启动时生效", "Update downloaded. Applies on next launch"],
+    updateUnavailable: ["暂时无法检查更新", "Could not check for updates"],
     period: ["统计时段", "Date range"], dayRange: ["今日", "Today"], weekRange: ["近 7 天", "Last 7 days"], monthRange: ["近 30 天", "Last 30 days"],
     tokens: ["Token 用量", "Token usage"], remaining: ["额度剩余趋势", "Remaining quota trend"],
+    weeklyStats: ["近 7 天用量统计", "Usage charts · 7 days"],
+    hourlyActivity: ["小时活跃度", "Hourly activity"], dailyTokens: ["每日 Token", "Daily tokens"],
+    tokenBreakdown: ["Token 构成", "Token breakdown"], dailyCache: ["缓存命中率", "Cache hit rate"],
+    cachedInput: ["缓存输入", "Cached input"], uncachedInput: ["未缓存输入", "Uncached input"], statsOutput: ["输出", "Output"],
+    noPoint: ["无记录", "No record"], futureHour: ["时段未到", "Hour has not started"],
+    lowActivity: ["少", "Low"], highActivity: ["多", "High"],
+    inspectHours: ["悬停或用方向键查看每小时记录", "Hover or use the arrow keys to inspect hourly records"],
+    inspectDays: ["悬停或聚焦查看当天记录", "Hover or focus to inspect each day"],
+    cacheFormula: ["缓存输入 ÷ 全部输入", "Cached input ÷ total input"],
     noHistory: ["这个时段还没有采集记录", "No samples in this date range"], data: ["查看数据", "View data"],
     quotaWindow: ["额度窗口", "Quota window"], time: ["时间", "Time"], value: ["用量", "Usage"], seconds: ["秒", "seconds"],
     gemini: ["Gemini 模型", "Gemini models"], thirdParty: ["Claude / GPT 模型", "Claude / GPT models"], argon: ["Gemini 4 Argon", "Gemini 4 Argon"],
@@ -39,6 +52,19 @@
     reached: ["等待额度刷新", "Awaiting quota refresh"], maximum: ["折叠栏勾选上限", "Collapsed bar selection limit"],
     readOnly: ["额度读取自桌面客户端。本机用量按可见会话日志统计。", "Account limits come from the desktop app. Token totals cover recorded local conversations."],
     creditBalance: ["AI 点数余额", "AI credit balance"], plan: ["订阅方案", "Subscription"],
+  };
+
+  const shortLabels = {
+    totalTokens: ["会话", "Session"], lastTokens: ["上轮", "Last"],
+    cacheRate: ["缓存命中", "Cache hit"], lastCacheRate: ["上轮命中", "Last hit"],
+    executionMs: ["耗时", "Run time"], compactions: ["压缩", "Compacts"],
+    inputTokens: ["输入", "Input"], outputTokens: ["输出", "Output"],
+    cacheReadTokens: ["缓存读取", "Cached"],
+    today: ["今日", "Today"], week: ["7 天", "7d"], all: ["本机累计", "Local total"],
+    weekRemaining: ["周", "Week"], fiveRemaining: ["5h", "5h"],
+    reset: ["重置", "Reset"], resetEta: ["倒计时", "Reset in"],
+    creditBalance: ["AI 点数", "AI credits"], plan: ["方案", "Plan"],
+    gemini: ["Gemini", "Gemini"], thirdParty: ["Claude/GPT", "Claude/GPT"], argon: ["Argon", "Argon"],
   };
 
   function element(tag, css, text) {
@@ -89,6 +115,9 @@
     ".tab,.range { min-height:27px; padding:2px 8px; border-color:transparent; color:var(--gray); background:transparent; }",
     ".tab[aria-pressed=true],.range[aria-pressed=true] { color:var(--gray); background:var(--hover); font-weight:var(--semibold); }",
     ".body { padding:10px 12px 11px; }",
+    ".footer { position:sticky; z-index:1; bottom:0; display:flex; align-items:baseline; gap:10px; padding:3px 12px 7px; background:var(--bg); color:var(--quiet); font-size:11.5px; }",
+    ".footer-note { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }",
+    ".credit { margin-inline-start:auto; white-space:nowrap; font-size:10.5px; }",
     ".columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; align-items:start; }",
     ".stack { display:grid; gap:9px; }",
     ".section { padding:8px 9px; border:1px solid var(--edge); border-radius:var(--radius-lg,8px); background:var(--surface); min-width:0; }",
@@ -117,6 +146,36 @@
     "select { min-height:27px; padding:2px 4px; max-width:100%; }",
     ".history-controls { flex-wrap:wrap; margin-bottom:6px; }",
     ".chart { width:100%; aspect-ratio:520/146; min-height:90px; display:block; }",
+    ".stats-card { --stats-cache:#5079ae; --stats-input:#427f69; --stats-output:#a16b37; }",
+    ".theme[data-dark] .stats-card { --stats-cache:#90add8; --stats-input:#78bba0; --stats-output:#d9ab7a; }",
+    ".stats-controls { margin:2px 0 6px; border-bottom:1px solid var(--edge); padding-bottom:4px; gap:4px; }",
+    ".stats-controls .range { border-radius:6px; padding-inline:6px; font-size:11.5px; }",
+    ".stats-plot { min-height:180px; }",
+    ".stats-heatmap { display:grid; grid-template-columns:35px repeat(24,minmax(0,1fr)); gap:2px; align-items:center; font-size:10px; margin-top:6px; }",
+    ".stats-heatmap .muted { font-size:inherit; }",
+    ".stat-hour,.heat-key i { background:color-mix(in srgb,var(--stats-cache) var(--strength,0%),var(--hover)); }",
+    ".stat-hour { padding:0; min-width:0; height:12px; border:0; border-radius:2px; }",
+    ".stat-hour:hover { outline:1px solid var(--gray); outline-offset:1px; }",
+    ".stat-hour[data-empty],.heat-key .missing,.stat-bar[data-empty] { background:repeating-linear-gradient(135deg,var(--edge) 0 1px,transparent 1px 3px); }",
+    ".stat-hour[data-future] { background:transparent; border:1px dotted var(--edge); }",
+    ".heat-key { display:flex; align-items:center; flex-wrap:wrap; gap:3px; margin-top:6px; color:var(--quiet); font-size:10px; }",
+    ".heat-key i { width:9px; height:9px; border-radius:2px; }",
+    ".heat-key .missing { margin-inline-start:6px; }",
+    ".stat-days { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); gap:0; }",
+    ".stat-day { appearance:none; border:0; background:transparent; min-width:0; padding:0 2px; color:var(--quiet); font-size:10px; border-radius:3px; text-align:center; }",
+    ".stat-bar-track { display:flex; align-items:end; justify-content:center; height:100px; border-bottom:1px solid var(--edge); }",
+    ".stat-bar { display:block; width:56%; max-width:32px; min-height:2px; border-radius:3px 3px 0 0; background:var(--stats-cache); }",
+    ".stat-date { display:block; margin-top:3px; white-space:nowrap; }",
+    ".stat-cache { position:relative; display:grid; min-height:112px; }",
+    ".stat-cache canvas,.stat-cache .stat-days { grid-area:1/1; width:100%; }",
+    ".stat-cache canvas { height:94px; pointer-events:none; }",
+    ".stat-cache .stat-day { display:flex; flex-direction:column; justify-content:end; align-items:center; }",
+    ".stat-cache .stat-day:hover { background:color-mix(in srgb,var(--ink) 5%,transparent); }",
+    ".stat-composition { display:flex; min-height:11px; overflow:hidden; border-radius:4px; background:var(--hover); margin:10px 0 7px; }",
+    ".stat-parts { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:5px 8px; margin:7px 0; font-size:11.5px; }",
+    ".stat-parts dt { display:flex; align-items:center; gap:6px; } .stat-parts dd { margin:0; text-align:end; }",
+    ".stat-parts i { width:8px; height:8px; border-radius:2px; }",
+    ".stat-point-detail { min-height:17px; overflow-wrap:anywhere; margin-top:5px; }",
     "details { margin-top:5px; } summary { cursor:pointer; color:var(--gray); min-height:24px; padding-top:2px; }",
     ".data-scroll { max-height:180px; overflow:auto; }",
     "table { width:100%; font-size:11.5px; border-collapse:collapse; }",
@@ -156,7 +215,12 @@
   });
   header.append(heading, tabs);
   const body = element("div", "body");
-  panel.append(header, body);
+  const footer = element("footer", "footer");
+  const footerNote = element("span", "footer-note");
+  footerNote.setAttribute("role", "status");
+  const credit = element("span", "credit");
+  footer.append(footerNote, credit);
+  panel.append(header, body, footer);
   theme.append(trigger, panel);
   shadow.append(style, theme);
 
@@ -166,6 +230,8 @@
   let activeTab = "overview";
   let rangeDays = 7;
   let chartBucket = null;
+  let usageChart = "hourlyActivity";
+  let selectedHour = "0";
   let mountPosition = null;
   let lastSummary = null;
   let lastBody = null;
@@ -178,6 +244,7 @@
       countdown: value.countdown === true,
       refreshSeconds: value.refreshSeconds === 30 ? 30 : 60,
       textTone: textTones.includes(value.textTone) ? value.textTone : defaults.textTone,
+      autoUpdate: value.autoUpdate !== false,
       selected: Array.isArray(value.selected)
         ? [...new Set(value.selected.filter(id => typeof id === "string" && id.length <= 180))].slice(0, 14)
         : [...defaults.selected],
@@ -201,8 +268,9 @@
     render(true);
   }
 
-  function t(id) {
-    return labels[id]?.[settings.language === "en" ? 1 : 0] || id;
+  function t(id, short = false) {
+    const names = (short && shortLabels[id]) || labels[id];
+    return names?.[settings.language === "en" ? 1 : 0] || id;
   }
 
   function locale() {
@@ -263,22 +331,22 @@
     return all.find(group => group.id === preferred || group.buckets.some(bucket => bucket.id === preferred)) || null;
   }
 
-  function groupName(group) {
+  function groupName(group, short = false) {
     const ids = group.buckets.map(bucket => bucket.id);
-    if (ids.some(id => /argon/i.test(id))) return t("argon");
-    if (ids.some(id => /^gemini-(weekly|5h)$/i.test(id))) return t("gemini");
-    if (ids.some(id => /^3p-(weekly|5h)$/i.test(id))) return t("thirdParty");
+    if (ids.some(id => /argon/i.test(id))) return t("argon", short);
+    if (ids.some(id => /^gemini-(weekly|5h)$/i.test(id))) return t("gemini", short);
+    if (ids.some(id => /^3p-(weekly|5h)$/i.test(id))) return t("thirdParty", short);
     return group.name || group.id;
   }
 
-  function bucketName(bucket) {
-    if (bucket.windowHours === 5) return t("fiveRemaining");
-    if (bucket.windowHours === 168) return t("weekRemaining");
+  function bucketName(bucket, short = false) {
+    if (bucket.windowHours === 5) return t("fiveRemaining", short);
+    if (bucket.windowHours === 168) return t("weekRemaining", short);
     return bucket.name || bucket.id;
   }
 
   function metric(id, value, fullValue) {
-    return {id, label: t(id), value, fullValue};
+    return {id, label: t(id), shortLabel: t(id, true), value, fullValue};
   }
 
   function sessionMetrics() {
@@ -319,7 +387,8 @@
     return {
       id: "bucket:" + bucket.id,
       label: bucketName(bucket),
-      shortLabel: groupName(group) + " " + bucketName(bucket),
+      fullLabel: groupName(group) + " " + bucketName(bucket),
+      shortLabel: groupName(group, true) + " " + bucketName(bucket, true),
       value: percent(finite(bucket.remaining) ? bucket.remaining * 100 : null),
     };
   }
@@ -328,7 +397,8 @@
     return {
       id: "reset:" + bucket.id,
       label: t("resetEta"),
-      shortLabel: groupName(group) + " " + bucketName(bucket) + " · " + t("resetEta"),
+      fullLabel: groupName(group) + " " + bucketName(bucket) + " · " + t("resetEta"),
+      shortLabel: groupName(group, true) + " " + bucketName(bucket, true) + " " + t("resetEta", true),
       value: resetEta(bucket.resetAt),
       resetAt: bucket.resetAt,
     };
@@ -357,7 +427,7 @@
     input.checked = settings.selected.includes(entry.id);
     input.dataset.metric = entry.id;
     label.append(input, element("span", "row-text", entry.label));
-    if (entry.shortLabel) input.setAttribute("aria-label", entry.shortLabel);
+    if (entry.fullLabel) input.setAttribute("aria-label", entry.fullLabel);
     const value = element("span", "row-value", entry.value);
     if (entry.resetAt) value.dataset.resetAt = String(entry.resetAt);
     if (finite(entry.fullValue)) value.title = entry.fullValue.toLocaleString(locale());
@@ -396,7 +466,7 @@
       const value = element("strong", "", item.value);
       if (item.resetAt) value.dataset.resetAt = String(item.resetAt);
       cell.append(value);
-      cell.title = (item.shortLabel || item.label) + " · " +
+      cell.title = (item.fullLabel || item.label) + " · " +
         (finite(item.fullValue) ? item.fullValue.toLocaleString(locale()) : item.value);
       return cell;
     }));
@@ -409,7 +479,7 @@
     }
     trigger.title = t("monitor") + (warning ? " · " + warning : "");
     trigger.setAttribute("aria-label", t("monitor") + (items.length ? " · " +
-      items.map(item => (item.shortLabel || item.label) + " " + item.value).join(" · ") : "") +
+      items.map(item => (item.fullLabel || item.label) + " " + item.value).join(" · ") : "") +
       (warning ? " · " + warning : ""));
   }
 
@@ -483,10 +553,7 @@
     }
     if (snapshot.quota?.readAt) quotaCard.append(element("p", "caption", t("updated") + " · " + time(snapshot.quota.readAt)));
     columns.append(stack, quotaCard);
-    const help = element("p", "caption", t("selected"));
-    help.setAttribute("role", "status");
-    help.dataset.selectionHelp = "";
-    body.append(columns, help);
+    body.append(columns);
   }
 
   function configField(label, input) {
@@ -524,9 +591,16 @@
       configField(t("textTone"), configSelect("textTone", textTones.map(tone => [tone, t(tone)]), settings.textTone)),
       configField(t("minimal"), configCheckbox("minimal")),
       configField(t("countdown"), configCheckbox("countdown")),
+      configField(t("autoUpdate"), configCheckbox("autoUpdate")),
     );
     card.append(controls);
-    body.append(card, element("p", "caption", t("readOnly")));
+    const update = snapshot.appUpdate;
+    if (settings.autoUpdate && update) {
+      const message = update.status === "ready" ? t("updateReady") + " · v" + update.version
+        : t(update.status === "current" ? "updateChecked" : "updateUnavailable");
+      card.append(element("p", "caption update-status", message));
+    }
+    body.append(card);
   }
 
 
@@ -643,6 +717,229 @@
     });
   }
 
+  function weeklyRows(now) {
+    const rows = Array.from({length:7}, (_, index) => {
+      const day = new Date(now);
+      day.setHours(0, 0, 0, 0);
+      day.setDate(day.getDate() + index - 6);
+      return {day, hours:Array(24).fill(null), records:[]};
+    });
+    const byDay = new Map(rows.map(row => [+row.day, row]));
+    for (const record of snapshot.stats ?? []) {
+      if (!finite(record.time) || record.time > now) continue;
+      const day = new Date(record.time);
+      const hour = day.getHours();
+      day.setHours(0, 0, 0, 0);
+      const row = byDay.get(+day);
+      if (!row) continue;
+      row.records.push(record);
+      if (finite(record.total)) row.hours[hour] = (row.hours[hour] ?? 0) + record.total;
+    }
+    return rows;
+  }
+
+  function sumStatField(records, field) {
+    if (!records.length || records.some(record => !finite(record[field]))) return null;
+    return records.reduce((sum, record) => sum + record[field], 0);
+  }
+
+  function statPoint(css, label, index) {
+    const point = element("button", css);
+    point.type = "button";
+    point.dataset.statPoint = String(index);
+    point.title = label;
+    point.setAttribute("aria-label", label);
+    return point;
+  }
+
+  function renderHeatmap(card, rows, formatDay, now) {
+    const grid = element("div", "stats-heatmap");
+    grid.append(element("span"));
+    for (let hour = 0; hour < 24; hour++) {
+      grid.append(element("span", "muted", hour % 6 === 0 || hour === 23 ? String(hour) : ""));
+    }
+    const highest = Math.max(1, ...rows.flatMap(row => row.hours.map(value => value ?? 0)));
+    for (const [index, row] of rows.entries()) {
+      const day = formatDay(row.day);
+      grid.append(element("span", "muted", day));
+      for (const [hour, value] of row.hours.entries()) {
+        const at = new Date(row.day);
+        at.setHours(hour);
+        const future = +at > now;
+        const label = day + " " + String(hour).padStart(2, "0") + ":00 · " +
+          (finite(value) ? tokens(value) + " Token" : t(future ? "futureHour" : "noPoint"));
+        const point = statPoint("stat-hour", label, index * 24 + hour);
+        point.tabIndex = point.dataset.statPoint === selectedHour ? 0 : -1;
+        if (finite(value)) point.style.setProperty("--strength", (value ? 25 + 75 * Math.sqrt(value / highest) : 8) + "%");
+        else point.setAttribute(future ? "data-future" : "data-empty", "");
+        grid.append(point);
+      }
+    }
+    const key = element("div", "heat-key", t("lowActivity"));
+    key.setAttribute("aria-hidden", "true");
+    for (const strength of [8, 34, 55, 77, 100]) {
+      const shade = element("i");
+      shade.style.setProperty("--strength", strength + "%");
+      key.append(shade);
+    }
+    key.append(t("highActivity"), element("i", "missing"), t("noPoint"));
+    card.append(grid, key);
+  }
+
+  function renderDailyTokens(card, rows, formatDay) {
+    const totals = rows.map(row => sumStatField(row.records.filter(record => finite(record.total)), "total"));
+    const high = Math.max(1, ...totals.map(total => total ?? 0));
+    const columns = element("div", "stat-days");
+    for (const [index, row] of rows.entries()) {
+      const date = formatDay(row.day);
+      const value = totals[index];
+      const point = statPoint("stat-day", date + " · " + (finite(value) ? tokens(value) + " Token" : t("noPoint")), index);
+      const track = element("span", "stat-bar-track");
+      track.setAttribute("aria-hidden", "true");
+      const bar = element("span", "stat-bar");
+      bar.style.height = (finite(value) ? value / high * 100 : 0) + "%";
+      bar.toggleAttribute("data-empty", !finite(value));
+      track.append(bar);
+      point.append(track, element("span", "stat-date", date));
+      columns.append(point);
+    }
+    card.append(columns);
+  }
+
+  function renderTokenBreakdown(card, rows) {
+    const records = rows.flatMap(row => row.records);
+    const parts = [
+      ["cachedInput", sumStatField(records, "cache"), "--stats-cache"],
+      ["uncachedInput", sumStatField(records, "input"), "--stats-input"],
+      ["statsOutput", sumStatField(records, "output"), "--stats-output"],
+    ];
+    const total = parts.every(([, value]) => finite(value)) ? parts.reduce((sum, [, value]) => sum + value, 0) : null;
+    const bar = element("div", "stat-composition");
+    bar.setAttribute("aria-hidden", "true");
+    const legend = element("dl", "stat-parts");
+    for (const [name, value, color] of parts) {
+      const share = total > 0 ? value / total * 100 : null;
+      const label = element("dt");
+      const marker = element("i");
+      marker.setAttribute("aria-hidden", "true");
+      marker.style.background = "var(" + color + ")";
+      label.append(marker, t(name));
+      legend.append(label, element("dd", "", tokens(value) + (share !== null ? " · " + percent(share) : "")));
+      if (share !== null) {
+        const segment = element("span");
+        segment.style.width = share + "%";
+        segment.style.background = marker.style.background;
+        bar.append(segment);
+      }
+    }
+    if (total > 0) card.append(bar);
+    card.append(legend);
+  }
+
+  function renderDailyCache(card, rows, formatDay) {
+    const shares = rows.map(({records}) => {
+      const input = sumStatField(records, "input");
+      const cache = sumStatField(records, "cache");
+      return finite(input) && finite(cache) && input + cache > 0 ? cache / (input + cache) : null;
+    });
+    const plot = element("div", "stat-cache");
+    const canvas = element("canvas");
+    canvas.width = 490;
+    canvas.height = 94;
+    canvas.setAttribute("aria-hidden", "true");
+    const days = element("div", "stat-days");
+    for (const [index, row] of rows.entries()) {
+      const date = formatDay(row.day);
+      const share = shares[index];
+      const point = statPoint("stat-day", date + " · " + (share === null ? t("noPoint") : percent(share * 100)), index);
+      point.append(element("span", "stat-date", date));
+      days.append(point);
+    }
+    plot.append(canvas, days);
+    card.append(plot);
+    requestAnimationFrame(() => {
+      const ctx = canvas.isConnected && canvas.getContext("2d");
+      if (!ctx) return;
+      const colors = getComputedStyle(card);
+      const xAt = index => canvas.width * (index + .5) / rows.length;
+      const yAt = share => 89 - share * 84;
+      ctx.strokeStyle = colors.getPropertyValue("--edge").trim();
+      ctx.beginPath();
+      for (const guide of [0, .5, 1]) {
+        ctx.moveTo(0, yAt(guide));
+        ctx.lineTo(canvas.width, yAt(guide));
+      }
+      ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle = colors.getPropertyValue("--stats-input").trim();
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (const [i, share] of shares.entries()) {
+        if (share === null) continue;
+        if (i > 0 && shares[i - 1] !== null) ctx.lineTo(xAt(i), yAt(share));
+        else ctx.moveTo(xAt(i), yAt(share));
+      }
+      ctx.stroke();
+      for (const [i, share] of shares.entries()) {
+        if (share === null) continue;
+        ctx.beginPath();
+        ctx.arc(xAt(i), yAt(share), 3, 0, 2 * Math.PI);
+        ctx.fill();
+      }
+    });
+  }
+
+  function renderUsageStats() {
+    const card = section(t("weeklyStats"));
+    card.classList.add("stats-card");
+    const selector = element("div", "history-controls stats-controls");
+    selector.setAttribute("role", "group");
+    selector.setAttribute("aria-label", t("weeklyStats"));
+    for (const id of ["hourlyActivity", "dailyTokens", "tokenBreakdown", "dailyCache"]) {
+      const button = element("button", "range", t(id));
+      button.type = "button";
+      button.dataset.usageChart = id;
+      button.setAttribute("aria-pressed", String(id === usageChart));
+      selector.append(button);
+    }
+    card.append(selector);
+    const plot = element("div", "stats-plot");
+    card.append(plot);
+    const now = Date.now();
+    const rows = weeklyRows(now);
+    const formatDay = new Intl.DateTimeFormat(locale(), {month:"numeric", day:"numeric"}).format;
+    if (usageChart === "hourlyActivity") renderHeatmap(plot, rows, formatDay, now);
+    else if (usageChart === "dailyTokens") renderDailyTokens(plot, rows, formatDay);
+    else if (usageChart === "tokenBreakdown") renderTokenBreakdown(plot, rows);
+    else renderDailyCache(plot, rows, formatDay);
+    if (usageChart !== "tokenBreakdown") {
+      const hint = usageChart === "hourlyActivity" ? "inspectHours" : usageChart === "dailyCache" ? "cacheFormula" : "inspectDays";
+      const detail = element("div", "muted stat-point-detail", t(hint));
+      const showPoint = event => {
+        const point = event.target.closest("[data-stat-point]");
+        if (!point) return;
+        detail.textContent = point.title;
+        if (event.type === "focusin" && point.classList.contains("stat-hour")) {
+          card.querySelector('.stat-hour[tabindex="0"]').tabIndex = -1;
+          point.tabIndex = 0;
+          selectedHour = point.dataset.statPoint;
+        }
+      };
+      card.addEventListener("pointerover", showPoint);
+      card.addEventListener("focusin", showPoint);
+      card.addEventListener("click", showPoint);
+      card.addEventListener("keydown", event => {
+        const point = event.target.closest(".stat-hour");
+        const directions = {ArrowRight:1, ArrowLeft:-1, ArrowDown:24, ArrowUp:-24};
+        if (!point || !Object.hasOwn(directions, event.key)) return;
+        event.preventDefault();
+        const index = Number(point.dataset.statPoint) + directions[event.key];
+        card.querySelector('[data-stat-point="' + index + '"]')?.focus();
+      });
+      plot.append(detail);
+    }
+    return card;
+  }
+
   function renderHistory() {
     const layout = element("div", "stack");
     const period = element("div", "history-controls");
@@ -683,7 +980,7 @@
       point.time >= start && finite(point.buckets?.[chartBucket]))
       .map(point => [point.time, point.buckets[chartBucket]]).sort((a, b) => a[0] - b[0]);
     chart(quotaCard, points, start, true);
-    layout.append(period, tokenCard, quotaCard);
+    layout.append(renderUsageStats(), period, tokenCard, quotaCard);
     body.append(layout);
   }
 
@@ -736,6 +1033,11 @@
     panel.style.top = Math.max(clear, placeAbove ? anchor.top - panel.offsetHeight - clear : anchor.bottom + clear) + "px";
   }
 
+  function setFooterNote(text) {
+    footerNote.textContent = text;
+    footerNote.title = text;
+  }
+
   function render(force = false) {
     if (!host.isConnected) return;
     syncTheme();
@@ -747,6 +1049,7 @@
       return;
     }
     title.textContent = t("monitor");
+    credit.textContent = "JiaYang-BUAA" + (snapshot.version ? " · v" + snapshot.version : "");
     close.setAttribute("aria-label", t("close"));
     for (const tab of tabButtons) {
       tab.textContent = t(tab.dataset.tab);
@@ -754,12 +1057,12 @@
     }
 
     const keyData = activeTab === "overview" ? [snapshot.quota, snapshot.session, snapshot.model, snapshot.activePool, snapshot.totals, snapshot.activity]
-      : activeTab === "history" ? [snapshot.history, snapshot.quotaHistory, groups().map(group => [group.id, group.buckets.map(bucket => bucket.id)])]
-      : null;
+      : activeTab === "history" ? [usageChart, Math.floor(Date.now() / 3600000), snapshot.stats, snapshot.history, snapshot.quotaHistory, groups().map(group => [group.id, group.buckets.map(bucket => bucket.id)])]
+      : snapshot.appUpdate;
     const signature = JSON.stringify([activeTab, settings, rangeDays, chartBucket, theme.hasAttribute("data-dark"), keyData]);
     if (force || signature !== lastBody) {
       const focus = shadow.activeElement;
-      const focusField = ["metric", "setting", "range", "activity-link"].find(name =>
+      const focusField = ["metric", "setting", "range", "activity-link", "usage-chart", "stat-point"].find(name =>
         focus?.hasAttribute("data-" + name));
       const focusValue = focusField ? focus.getAttribute("data-" + focusField) : null;
       const details = new Set([...body.querySelectorAll("details[open]")].map(item => item.dataset.detail));
@@ -768,6 +1071,7 @@
       if (activeTab === "overview") renderOverview();
       else if (activeTab === "history") renderHistory();
       else renderSettings();
+      setFooterNote(activeTab === "overview" ? t("selected") : activeTab === "settings" ? t("readOnly") : "");
       for (const item of body.querySelectorAll("details")) item.open = details.has(item.dataset.detail);
       if (focusField) {
         [...body.querySelectorAll("[data-" + focusField + "]")]
@@ -805,6 +1109,12 @@
     render(true);
   });
   body.addEventListener("click", event => {
+    const chartId = event.target.closest("[data-usage-chart]")?.dataset.usageChart;
+    if (chartId) {
+      usageChart = chartId;
+      render(true);
+      return;
+    }
     const value = event.target.closest("[data-range]")?.dataset.range;
     if (!value) return;
     rangeDays = Number(value);
@@ -817,7 +1127,7 @@
       const limit = settings.minimal ? 14 : 8;
       if (input.checked && settings.selected.length >= limit) {
         input.checked = false;
-        body.querySelector("[data-selection-help]").textContent = t("maximum") + " · " + limit;
+        setFooterNote(t("maximum") + " · " + limit);
         return;
       }
       settings.selected = input.checked ? [...settings.selected, id] : settings.selected.filter(item => item !== id);
