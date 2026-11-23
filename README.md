@@ -62,4 +62,10 @@ pwsh -NoProfile -File .\scripts\launch.ps1 -Console
 
 `--probe` 输出当前桌面版的额度和本机用量汇总。新版 Antigravity 需从专用快捷方式启动后再运行诊断。如果命令行启用了 Node.js 环境代理，将 `127.0.0.1` 加入该终端的 `NO_PROXY`。诊断和后台日志不包含会话正文、账号邮箱或认证令牌。
 
-由 [@JiaYang-BUAA](https://github.com/JiaYang-BUAA) 维护。同系列项目 [Codex Usage Monitor for Windows](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)。本项目使用 [MIT 许可](LICENSE)。
+## 贡献者
+
+- [JiaYang-BUAA](https://github.com/JiaYang-BUAA) · 项目维护
+- Codex · AI 开发协助
+- Gemini · AI 开发协助
+
+同系列项目 [Codex Usage Monitor for Windows](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)。本项目使用 [MIT 许可](LICENSE)。
