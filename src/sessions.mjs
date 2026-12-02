@@ -3,6 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { readOutputSpeed } from "./output-speed.mjs";
 
 const DEFAULT_ROOT = join(homedir(), ".gemini", "antigravity", "brain");
 const FULL_LOG = "transcript_full.jsonl";
@@ -311,28 +312,43 @@ export class SessionStore {
     return matches.length === 1 ? matches[0].conversation_id : null;
   }
 
-  snapshot(conversationId, now = Date.now()) {
+  snapshot(conversationId, now = Date.now(), includeHistory = true) {
     const summary = this.#summaries.get(conversationId);
     const record = this.#byId.get(conversationId);
     const today = localMidnight(now);
     const startOfWeek = localMidnight(now, 6);
-    const startOfHistory = localMidnight(now, 29);
-    const currentHour = localHour(now);
     const days = [...this.#dayTotals].filter(([day]) => day >= startOfWeek && day <= today);
-    const hours = [...this.#hourTotals]
-      .filter(([time]) => time >= startOfHistory && time <= currentHour)
-      .sort(([a], [b]) => a - b);
-    return {
-      session: record ? summarizeSession(record.steps, summary, record.truncated) : null,
+    const session = record ? summarizeSession(record.steps, summary, record.truncated) : null;
+    if (session) {
+      const step = record.steps.findLast(step => step.type === "PLANNER_RESPONSE" && step.done);
+      // Each record is replaced when its transcript changes. Retry missing or delayed
+      // SQLite metadata while the conversation is visible without polling the whole DB.
+      if (step?.output > 0 && step.at !== null && record.speed == null && now >= (record.retrySpeedAt ?? 0)) {
+        const directory = join(dirname(this.#root), "conversations");
+        record.speed = readOutputSpeed(directory, conversationId, step);
+        record.retrySpeedAt = now + 5000;
+      }
+      session.lastOutputSpeed = record.speed ?? null;
+    }
+    const snapshot = {
+      session,
       totals: {
         today: this.#dayTotals.get(today) ?? null,
         week: days.length ? days.reduce((total, [, value]) => total + value, 0) : null,
         all: this.#all,
       },
-      history: hours.filter(([, bucket]) => bucket.total !== null)
-        .map(([time, { total }]) => ({ time, total })),
-      stats: hours.filter(([time]) => time >= startOfWeek)
-        .map(([time, bucket]) => ({ time, ...bucket })),
     };
+    if (includeHistory) {
+      const startOfHistory = localMidnight(now, 29);
+      const currentHour = localHour(now);
+      const hours = [...this.#hourTotals]
+        .filter(([time]) => time >= startOfHistory && time <= currentHour)
+        .sort(([a], [b]) => a - b);
+      snapshot.history = hours.filter(([, bucket]) => bucket.total !== null)
+        .map(([time, { total }]) => ({ time, total }));
+      snapshot.stats = hours.filter(([time]) => time >= startOfWeek)
+        .map(([time, bucket]) => ({ time, ...bucket }));
+    }
+    return snapshot;
   }
 }

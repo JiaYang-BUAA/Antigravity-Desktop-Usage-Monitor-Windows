@@ -5,9 +5,18 @@
   if (window[key]) return;
   const settingsKey = "antigravity-usage-monitor.settings.1";
   const textTones = ["lighter", "default", "darker"];
-  const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", autoUpdate: true, selected: ["weekRemaining", "totalTokens"]};
+  const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", autoUpdate: true, lowQuotaAlert: false, selected: ["weekRemaining", "totalTokens"]};
 
   const labels = {
+    lastOutputSpeed: ["上次输出速度", "Last output speed"],
+    lowQuotaAlert: ["额度降至 10% 时提醒", "Notify when quota drops to 10%"],
+    lowQuota: ["额度偏低", "Low quota"],
+    retry: ["立即重试", "Retry now"], retrying: ["正在重试…", "Retrying…"],
+    "not-ready": ["桌面客户端尚未就绪", "Desktop client is not ready"],
+    "no-quota": ["本次未返回额度", "No quota returned"],
+    "read-failed": ["本次额度读取失败", "Quota read failed"],
+    previousAccount: ["上次使用的账号 · 历史读数", "Previously used account · saved reading"],
+    loadingStats: ["正在读取统计…", "Loading statistics…"],
     monitor: ["Antigravity 用量", "Antigravity Usage"], close: ["关闭", "Close"],
     overview: ["用量", "Usage"], history: ["统计", "Stats"], settings: ["设置", "Settings"],
     session: ["本会话", "This conversation"], quotas: ["账户额度", "Account limits"], local: ["本机用量", "Recorded on this PC"],
@@ -35,6 +44,14 @@
     updateUnavailable: ["暂时无法检查更新", "Could not check for updates"],
     period: ["统计时段", "Date range"], dayRange: ["今日", "Today"], weekRange: ["近 7 天", "Last 7 days"], monthRange: ["近 30 天", "Last 30 days"],
     tokens: ["Token 用量", "Token usage"], remaining: ["额度剩余趋势", "Remaining quota trend"],
+    trendInspect: ["移动指针、点击或用方向键查看采样", "Hover, click, or use the arrow keys to inspect samples"],
+    trendLeft: ["剩余", "Remaining"], trendFirst: ["首个采样", "First sample"],
+    trendReset: ["进入新重置周期", "New reset window"], trendRise: ["额度回升", "Balance rose"],
+    trendDrop: ["较前次减少", "Down from previous sample"], trendSteady: ["与前次持平", "No change"],
+    trendGap: ["采样有间断", "Gap between samples"], trendPp: [" 个百分点", " pp"],
+    trendRate: ["近一小时平均消耗", "Last-hour average usage"],
+    trendRateUnit: [" 个百分点/小时", " pp/hour"],
+    trendRateUnknown: ["连续采样不足", "Insufficient continuous samples"],
     weeklyStats: ["近 7 天用量统计", "Usage charts · 7 days"],
     hourlyActivity: ["小时活跃度", "Hourly activity"], dailyTokens: ["每日 Token", "Daily tokens"],
     tokenBreakdown: ["Token 构成", "Token breakdown"], dailyCache: ["缓存命中率", "Cache hit rate"],
@@ -55,6 +72,7 @@
   };
 
   const shortLabels = {
+    lastOutputSpeed: ["速度", "Speed"],
     totalTokens: ["会话", "Session"], lastTokens: ["上轮", "Last"],
     cacheRate: ["缓存命中", "Cache hit"], lastCacheRate: ["上轮命中", "Last hit"],
     executionMs: ["耗时", "Run time"], compactions: ["压缩", "Compacts"],
@@ -91,9 +109,9 @@
     "button,select { background:var(--surface); border:1px solid var(--edge); border-radius:var(--radius-lg,8px); cursor:pointer; }",
     "button:hover,select:hover { background:var(--hover); }",
     "button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid var(--gray); outline-offset:2px; }",
-    ".trigger { --trigger-text:color-mix(in srgb,var(--quiet) 85%,var(--gray)); display:flex; align-items:center; justify-content:flex-start; min-height:28px; max-width:100%; gap:5px; padding:2px 7px; color:var(--trigger-text); font-size:12px; line-height:16px; text-align:start; border-radius:9999px; border-color:transparent; background:transparent; }",
-    '.trigger[data-text-tone="lighter"] { color:color-mix(in srgb,var(--trigger-text) 92%,var(--background,var(--bg))); }',
-    '.trigger[data-text-tone="darker"] { color:color-mix(in srgb,var(--trigger-text) 58%,var(--ink)); }',
+    ".trigger { --trigger-text:color-mix(in srgb,var(--quiet) 85%,var(--gray)); display:flex; align-items:center; justify-content:flex-start; min-height:28px; max-width:100%; gap:5px; padding:2px 7px; color:color-mix(in srgb,var(--trigger-text) var(--text-strength,92%),var(--background,var(--bg))); font-size:12px; line-height:16px; text-align:start; border-radius:9999px; border-color:transparent; background:transparent; }",
+    '.trigger[data-text-tone="lighter"] { --text-strength:84%; }',
+    '.trigger[data-text-tone="darker"] { --text-strength:100%; }',
     ".trigger[aria-expanded=true] { background:var(--hover); }",
     ".items { display:flex; flex-wrap:wrap; gap:2px 8px; justify-content:flex-end; min-width:0; }",
     ".item { display:inline-flex; align-items:baseline; gap:4px; white-space:nowrap; }",
@@ -105,8 +123,9 @@
     ".warning { color:var(--caution); }",
     ".ring { flex:0 0 11px; height:11px; width:11px; border-radius:50%; position:relative; border:1px solid var(--gray); }",
     ".ring::before { content:''; position:absolute; left:4px; top:1px; height:4px; width:1px; background:var(--gray); transform:rotate(var(--angle,0deg)); transform-origin:center bottom; }",
-    ".panel { position:fixed; inset:auto; margin:0; width:min(552px,calc(100vw - 16px)); max-height:calc(100vh - 16px); z-index:2147483647; padding:0; background:var(--bg); color:var(--ink); border:1px solid var(--edge); border-radius:var(--card-radius,12px); box-shadow:var(--shadow-lg,0 10px 28px rgb(0 0 0 / .15)); overflow:auto; overscroll-behavior:contain; text-align:start; }",
-    "header { position:sticky; z-index:1; top:0; background:var(--bg); padding:9px 12px 7px; border-bottom:1px solid var(--edge); }",
+    ".panel { position:fixed; inset:auto; margin:0; width:min(552px,calc(100vw - 16px)); height:var(--panel-height); max-height:calc(100vh - 16px); z-index:2147483647; padding:0; background:var(--bg); color:var(--ink); border:1px solid var(--edge); border-radius:var(--card-radius,12px); box-shadow:var(--shadow-lg,0 10px 28px rgb(0 0 0 / .15)); overflow:hidden; text-align:start; }",
+    ".panel:not([hidden]) { display:grid; grid-template-rows:auto minmax(0,1fr) auto; }",
+    "header { background:var(--bg); padding:9px 12px 7px; border-bottom:1px solid var(--edge); }",
     ".line,.tabs,.row,.section-head,.history-controls { display:flex; align-items:center; gap:7px; }",
     ".line,.row,.section-head { justify-content:space-between; }",
     ".title { font-size:14px; font-weight:var(--semibold); }",
@@ -114,8 +133,8 @@
     ".tabs { gap:4px; margin-top:5px; }",
     ".tab,.range { min-height:27px; padding:2px 8px; border-color:transparent; color:var(--gray); background:transparent; }",
     ".tab[aria-pressed=true],.range[aria-pressed=true] { color:var(--gray); background:var(--hover); font-weight:var(--semibold); }",
-    ".body { padding:10px 12px 11px; }",
-    ".footer { position:sticky; z-index:1; bottom:0; display:flex; align-items:baseline; gap:10px; padding:3px 12px 7px; background:var(--bg); color:var(--quiet); font-size:11.5px; }",
+    ".body { padding:10px 12px 11px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }",
+    ".footer { display:flex; align-items:baseline; gap:10px; padding:3px 12px 7px; background:var(--bg); color:var(--quiet); font-size:11.5px; }",
     ".footer-note { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }",
     ".credit { margin-inline-start:auto; white-space:nowrap; font-size:10.5px; }",
     ".columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; align-items:start; }",
@@ -145,7 +164,10 @@
     ".config { display:grid; gap:6px; } .config .line { min-height:29px; }",
     "select { min-height:27px; padding:2px 4px; max-width:100%; }",
     ".history-controls { flex-wrap:wrap; margin-bottom:6px; }",
-    ".chart { width:100%; aspect-ratio:520/146; min-height:90px; display:block; }",
+    ".chart { contain:size; width:100%; aspect-ratio:520/146; min-height:90px; display:block; }",
+    ".trend-plot { position:relative; } .trend-plot canvas { cursor:crosshair; border-radius:3px; }",
+    ".trend-plot canvas:focus-visible { outline:2px solid var(--gray); outline-offset:1px; }",
+    ".trend-marker { position:absolute; width:9px; height:9px; border:2px solid var(--gray); border-radius:50%; background:var(--bg); transform:translate(-50%,-50%); pointer-events:none; }",
     ".stats-card { --stats-cache:#5079ae; --stats-input:#427f69; --stats-output:#a16b37; }",
     ".theme[data-dark] .stats-card { --stats-cache:#90add8; --stats-input:#78bba0; --stats-output:#d9ab7a; }",
     ".stats-controls { margin:2px 0 6px; border-bottom:1px solid var(--edge); padding-bottom:4px; gap:4px; }",
@@ -166,7 +188,7 @@
     ".stat-bar-track { display:flex; align-items:end; justify-content:center; height:100px; border-bottom:1px solid var(--edge); }",
     ".stat-bar { display:block; width:56%; max-width:32px; min-height:2px; border-radius:3px 3px 0 0; background:var(--stats-cache); }",
     ".stat-date { display:block; margin-top:3px; white-space:nowrap; }",
-    ".stat-cache { position:relative; display:grid; min-height:112px; }",
+    ".stat-cache { position:relative; display:grid; grid-template-columns:minmax(0,1fr); min-height:112px; }",
     ".stat-cache canvas,.stat-cache .stat-days { grid-area:1/1; width:100%; }",
     ".stat-cache canvas { height:94px; pointer-events:none; }",
     ".stat-cache .stat-day { display:flex; flex-direction:column; justify-content:end; align-items:center; }",
@@ -230,11 +252,18 @@
   let activeTab = "overview";
   let rangeDays = 7;
   let chartBucket = null;
+  let trendSelection = null;
   let usageChart = "hourlyActivity";
   let selectedHour = "0";
   let mountPosition = null;
   let lastSummary = null;
   let lastBody = null;
+  let retryQueued = false;
+  let statsRevision = 0;
+  let alertEpoch = null;
+  let alertSample = null;
+  const alertBuckets = new Map();
+  let lowNotice = null;
 
   function normalizeSettings(raw) {
     const value = raw || {};
@@ -242,6 +271,7 @@
       language: value.language === "en" ? "en" : "zh",
       minimal: value.minimal === true,
       countdown: value.countdown === true,
+      lowQuotaAlert: value.lowQuotaAlert === true,
       refreshSeconds: value.refreshSeconds === 30 ? 30 : 60,
       textTone: textTones.includes(value.textTone) ? value.textTone : defaults.textTone,
       autoUpdate: value.autoUpdate !== false,
@@ -355,6 +385,7 @@
     return [
       metric("totalTokens", tokens(session.totalTokens), session.totalTokens),
       metric("lastTokens", tokens(session.lastTokens), session.lastTokens),
+      metric("lastOutputSpeed", finite(session.lastOutputSpeed) ? session.lastOutputSpeed.toLocaleString(locale(), {maximumFractionDigits:1}) + " tok/s" : "--"),
       metric("cacheRate", percent(session.cacheRate)),
       metric("lastCacheRate", percent(session.lastCacheRate)),
       metric("executionMs", finite(session.executionMs) ? approximation + duration(session.executionMs) : "--"),
@@ -452,12 +483,44 @@
     return card;
   }
 
+  function quotaNotice() {
+    const quota = snapshot.quota;
+    const epoch = quota?.accountEpoch;
+    if (!settings.lowQuotaAlert || epoch == null || epoch !== alertEpoch) {
+      alertBuckets.clear();
+      alertSample = null;
+      lowNotice = null;
+      alertEpoch = epoch;
+    }
+    if (!settings.lowQuotaAlert || epoch == null || quota.stale || !finite(quota.readAt)) return null;
+    const active = activeGroup();
+    if (alertSample !== quota.readAt) {
+      alertSample = quota.readAt;
+      for (const group of groups()) for (const bucket of group.buckets) {
+        if (!finite(bucket.remaining)) continue;
+        const previous = alertBuckets.get(bucket.id);
+        const newWindow = previous && finite(previous.resetAt) && quota.readAt >= previous.resetAt && bucket.resetAt !== previous.resetAt;
+        let warned = Boolean(previous?.warned && !newWindow);
+        if (!warned && !newWindow && group === active && previous?.remaining > .10 && bucket.remaining <= .10) {
+          lowNotice = {group:group.id, bucket:bucket.id, until:Date.now() + 15000};
+          warned = true;
+        }
+        if (previous && bucket.remaining > .10 && !finite(bucket.resetAt)) warned = false;
+        alertBuckets.set(bucket.id, {remaining:bucket.remaining, resetAt:bucket.resetAt, warned});
+      }
+    }
+    const bucket = lowNotice?.group === active?.id && active?.buckets.find(item => item.id === lowNotice?.bucket);
+    if (!bucket || bucket.remaining > .10 || Date.now() >= lowNotice.until) return null;
+    return t("lowQuota") + " · " + bucketName(bucket, true) + " " + percent(bucket.remaining * 100);
+  }
+
   function renderSummary() {
     const metrics = new Map(catalog().map(entry => [entry.id, entry]));
     const items = settings.selected.map(id => metrics.get(id)).filter(Boolean).slice(0, settings.minimal ? 14 : 8);
     const failed = snapshot.quota?.stale === true && items.some(item => /Remaining$|^(bucket:|reset)/.test(item.id));
     const warning = failed ? t(snapshot.quota.readAt ? "stale" : "unavailable") : null;
-    const signature = JSON.stringify([settings.language, settings.minimal, warning, items]);
+    const notice = quotaNotice();
+    const signature = JSON.stringify([settings.language, settings.minimal, warning, notice, items]);
     if (signature === lastSummary) return;
     lastSummary = signature;
     summary.replaceChildren(...items.map(item => {
@@ -471,6 +534,11 @@
       return cell;
     }));
     if (!items.length) summary.append(element("span", "", t("noMetrics")));
+    if (notice) {
+      const label = element("span", "item warning", notice);
+      label.setAttribute("role", "status");
+      summary.prepend(label);
+    }
     if (warning) {
       const label = element("span", "warning", "!");
       label.setAttribute("aria-label", warning);
@@ -529,6 +597,16 @@
     const status = element("span", "state " + state, t(state));
     status.setAttribute("role", "status");
     const quotaCard = section(t("quotas"), status);
+    if (snapshot.quota?.stale || snapshot.quota?.error) {
+      const retryLine = element("div", "line");
+      retryLine.append(element("span", "caption", t(snapshot.quota.error || "read-failed")));
+      const retry = element("button", "", t(retryQueued || snapshot.quota.refreshing ? "retrying" : "retry"));
+      retry.type = "button";
+      retry.dataset.retry = "";
+      retry.disabled = retryQueued || Boolean(snapshot.quota.refreshing);
+      retryLine.append(retry);
+      quotaCard.append(retryLine);
+    }
     const model = snapshot.model || snapshot.session?.model;
     const selectedGroup = activeGroup();
     quotaCard.append(element("p", "subhead", model ? t("model") + " · " + model : t("modelUnknown")));
@@ -552,6 +630,18 @@
       quotaCard.append(card);
     }
     if (snapshot.quota?.readAt) quotaCard.append(element("p", "caption", t("updated") + " · " + time(snapshot.quota.readAt)));
+    const previous = snapshot.quota?.previousReading;
+    if (previous?.groups?.length) {
+      const details = element("details");
+      details.dataset.detail = "previous-account";
+      details.append(element("summary", "", t("previousAccount") + " · " + time(previous.readAt)));
+      for (const group of previous.groups) {
+        const values = group.buckets.filter(bucket => finite(bucket.remaining)).map(bucket =>
+          bucketName(bucket) + " " + percent(bucket.remaining * 100));
+        details.append(element("p", "caption", groupName(group) + " · " + values.join(" · ")));
+      }
+      quotaCard.append(details);
+    }
     columns.append(stack, quotaCard);
     body.append(columns);
   }
@@ -591,6 +681,7 @@
       configField(t("textTone"), configSelect("textTone", textTones.map(tone => [tone, t(tone)]), settings.textTone)),
       configField(t("minimal"), configCheckbox("minimal")),
       configField(t("countdown"), configCheckbox("countdown")),
+      configField(t("lowQuotaAlert"), configCheckbox("lowQuotaAlert")),
       configField(t("autoUpdate"), configCheckbox("autoUpdate")),
     );
     card.append(controls);
@@ -623,21 +714,111 @@
     return [...summed].sort((a, b) => a[0] - b[0]);
   }
 
-  function drawChart(canvas, points, start, trend) {
+  const chartDrawers = new WeakMap();
+  function paintChart(canvas, width, height, pixels) {
+    const draw = chartDrawers.get(canvas);
+    if (!draw || !canvas.isConnected || !width || !height) return;
+    const pixelWidth = pixels?.inlineSize || Math.round(width * devicePixelRatio);
+    const pixelHeight = pixels?.blockSize || Math.round(height * devicePixelRatio);
+    if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+    if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     const context = canvas.getContext("2d");
     if (!context) return;
+    context.setTransform(pixelWidth / width, 0, 0, pixelHeight / height, 0, 0);
+    context.clearRect(0, 0, width, height);
+    context.save();
+    try { draw(context, width, height); } finally { context.restore(); }
+  }
+
+  const chartResize = new ResizeObserver(entries => {
+    for (const entry of entries) {
+      const {width, height} = entry.contentRect;
+      paintChart(entry.target, width, height, entry.devicePixelContentBoxSize?.[0]);
+    }
+  });
+
+  function watchChart(canvas, draw) {
+    chartDrawers.set(canvas, draw);
+    chartResize.observe(canvas, {box:"device-pixel-content-box"});
+  }
+
+  const trendGapMs = 10 * 60_000;
+
+  function quotaTrendPoints(history, bucket, end) {
+    const points = [];
+    let last = null;
+    let missed = false;
+    for (const sample of history) {
+      const at = sample.time;
+      if (!finite(at) || at > end || (last && at <= last.at)) continue;
+      const value = sample.buckets?.[bucket];
+      if (!finite(value)) { missed = true; continue; }
+      const resetAt = sample.resets?.[bucket];
+      const gap = Boolean(last && (missed || at - last.at > trendGapMs));
+      // A rolling reset estimate can move while it is still in the future.
+      const crossedReset = Boolean(last && finite(last.resetAt) && last.at < last.resetAt && last.resetAt <= at);
+      const reset = Boolean(last && finite(last.resetAt) && last.resetAt <= at && finite(resetAt) && resetAt > at);
+      const delta = last ? (value - last.value) * 100 : null;
+      points.push([at, value, {delta, gap, reset, boundary: gap || crossedReset || reset || delta > 0}]);
+      last = {at, value, resetAt};
+      missed = false;
+    }
+    return points;
+  }
+
+  function hourlyQuotaRate(points, now) {
+    const latest = points.at(-1);
+    if (!latest || now - latest[0] > trendGapMs) return null;
+    const hour = 3_600_000;
+    const cutoff = now - hour;
+    let i = points.length - 1;
+    while (i > 0 && points[i - 1][0] >= cutoff) {
+      if (points[i][2].boundary) return null;
+      i--;
+    }
+    const first = points[i];
+    const elapsed = latest[0] - first[0];
+    if (first[0] - cutoff > trendGapMs || elapsed < hour - trendGapMs) return null;
+    return (first[1] - latest[1]) * 100 * hour / elapsed;
+  }
+
+  function nearestSample(points, at) {
+    let low = 0, high = points.length - 1;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (points[mid][0] < at) low = mid + 1;
+      else high = mid;
+    }
+    return low > 0 && at - points[low - 1][0] < points[low][0] - at ? low - 1 : low;
+  }
+
+  function trendPointText([at, value, change]) {
+    const parts = [time(at), t("trendLeft") + " " + percent(value * 100)];
+    if (change.reset) parts.push(t("trendReset"));
+    if (change.delta === null) parts.push(t("trendFirst"));
+    else if (change.delta === 0) parts.push(t("trendSteady"));
+    else {
+      const number = Math.abs(change.delta).toLocaleString(locale(), {maximumFractionDigits:2});
+      parts.push(t(change.delta > 0 ? "trendRise" : "trendDrop") + " " + number + t("trendPp"));
+    }
+    if (change.gap) parts.push(t("trendGap"));
+    return parts.join(" · ");
+  }
+
+  function drawChart(context, W, H, points, start, trend) {
     const colors = getComputedStyle(theme);
-    const W = 520, H = 146;
-    const xMin = 48, xMax = W - 6, yMin = 12, yMax = H - 22;
     const end = Date.now();
     const high = trend ? 1 : Math.max(1, ...points.map(point => point[1]));
+    context.font = `${colors.fontWeight} 12px ${colors.fontFamily}`;
+    const labels = [0, .5, 1].map(fraction => trend ? percent(100 * fraction) : tokens(high * fraction));
+    const xMin = Math.ceil(Math.max(...labels.map(label => context.measureText(label).width))) + 10;
+    const xMax = W - 6, yMin = 12, yMax = H - 22;
     const getX = n => xMin + (xMax - xMin) * (n - start) / Math.max(1, end - start);
     const getY = n => yMax - (yMax - yMin) * n / high;
     const color = name => colors.getPropertyValue(name).trim();
-    context.font = `${colors.fontWeight} 12px ${colors.fontFamily}`;
     context.lineWidth = 1;
-    for (const top of [0, .5, 1]) {
-      const y = getY(high * top);
+    for (const [index, label] of labels.entries()) {
+      const y = getY(high * index / 2);
       context.strokeStyle = color("--edge");
       context.beginPath();
       context.moveTo(xMin, y);
@@ -645,7 +826,7 @@
       context.stroke();
       context.fillStyle = color("--quiet");
       context.textAlign = "right";
-      context.fillText(trend ? percent(100 * top) : tokens(high * top), xMin - 6, y + 4);
+      context.fillText(label, xMin - 6, y + 4);
     }
     context.fillStyle = color("--quiet");
     context.textAlign = "left";
@@ -654,23 +835,33 @@
     context.fillText(time(end, rangeDays !== 1), xMax, H - 4);
     if (trend) {
       context.strokeStyle = color("--gray");
-      context.fillStyle = context.strokeStyle;
       context.lineWidth = 2;
+      context.lineJoin = "round";
+      context.lineCap = "round";
       context.beginPath();
-      let previous = null;
-      for (const point of points) {
-        const x = getX(point[0]), y = getY(point[1]);
-        if (previous === null || point[0] - previous > 10 * 60 * 1000) context.moveTo(x, y);
-        else context.lineTo(x, y);
-        previous = point[0];
+      for (const [i, [at, value]] of points.entries()) {
+        const x = getX(at), y = getY(value);
+        if (i === 0 || points[i][2].boundary) {
+          context.moveTo(x, y);
+          // Round caps make a dot for isolated samples.
+          if (i + 1 === points.length || points[i + 1][2].boundary) context.lineTo(x + .01, y);
+        } else {
+          context.lineTo(x, y);
+        }
       }
       context.stroke();
-      for (const point of points) {
-        context.beginPath();
-        context.arc(getX(point[0]), getY(point[1]), 1.7, 0, 2 * Math.PI);
-        context.fill();
+      context.fillStyle = color("--gray");
+      for (const [at, value, change] of points) {
+        if (!change.reset && !(change.delta > 0)) continue;
+        const x = getX(at), y = getY(value);
+        if (change.reset) context.fillRect(x - 2, y - 2, 4, 4);
+        else {
+          context.beginPath();
+          context.arc(x, y, 2, 0, 2 * Math.PI);
+          context.fill();
+        }
       }
-      return;
+      return {xMin, xMax, getX, getY, end};
     }
     context.fillStyle = color("--gray");
     const width = Math.max(3, Math.min(22, (xMax - xMin) / (rangeDays === 1 ? 25 : rangeDays + 1) - 4));
@@ -689,9 +880,65 @@
     const canvas = element("canvas", "chart");
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", t(trend ? "remaining" : "tokens"));
-    canvas.width = 520;
-    canvas.height = 146;
-    card.append(canvas);
+    if (trend) {
+      const plot = element("div", "trend-plot");
+      const marker = element("i", "trend-marker");
+      marker.hidden = true;
+      const readout = element("div", "muted stat-point-detail");
+      plot.append(canvas, marker);
+      card.append(plot, readout);
+      canvas.dataset.statPoint = "quota-trend";
+      canvas.tabIndex = 0;
+      canvas.setAttribute("role", "slider");
+      canvas.setAttribute("aria-valuemin", "1");
+      canvas.setAttribute("aria-valuemax", String(points.length));
+      canvas.title = t("trendInspect");
+      const last = points.length - 1;
+      let index = last;
+      if (trendSelection?.bucket === chartBucket && trendSelection.range === rangeDays) {
+        const found = nearestSample(points, trendSelection.time);
+        if (points[found][0] === trendSelection.time) index = found;
+      }
+      let axes;
+      function updatePoint() {
+        const point = points[index];
+        const description = trendPointText(point);
+        readout.textContent = description;
+        canvas.setAttribute("aria-valuenow", String(index + 1));
+        canvas.setAttribute("aria-valuetext", description);
+        if (!axes) return;
+        marker.style.left = axes.getX(point[0]) + "px";
+        marker.style.top = axes.getY(point[1]) + "px";
+        marker.hidden = false;
+      }
+      function select(indexToShow) {
+        index = indexToShow;
+        trendSelection = {bucket:chartBucket, range:rangeDays, time:points[index][0]};
+        updatePoint();
+      }
+      function inspect(event) {
+        if (!axes || axes.xMax <= axes.xMin) return;
+        const x = event.clientX - canvas.getBoundingClientRect().left;
+        const at = start + (x - axes.xMin) * (axes.end - start) / (axes.xMax - axes.xMin);
+        const next = nearestSample(points, at);
+        if (next !== index) select(next);
+      }
+      canvas.addEventListener("pointermove", inspect);
+      canvas.addEventListener("click", inspect);
+      canvas.addEventListener("keydown", event => {
+        const choices = {ArrowLeft:index - 1, ArrowDown:index - 1, ArrowRight:index + 1, ArrowUp:index + 1, Home:0, End:last};
+        if (!Object.hasOwn(choices, event.key)) return;
+        event.preventDefault();
+        select(Math.max(0, Math.min(last, choices[event.key])));
+      });
+      watchChart(canvas, (ctx, width, height) => {
+        axes = drawChart(ctx, width, height, points, start, true);
+        updatePoint();
+      });
+    } else {
+      card.append(canvas);
+      watchChart(canvas, (ctx, width, height) => drawChart(ctx, width, height, points, start, false));
+    }
 
     const detail = element("details");
     detail.dataset.detail = trend ? "quota" : "token";
@@ -712,9 +959,6 @@
     wrap.append(table);
     detail.append(element("summary", "", t("data")), wrap);
     card.append(detail);
-    requestAnimationFrame(() => {
-      if (canvas.isConnected) drawChart(canvas, points, start, trend);
-    });
   }
 
   function weeklyRows(now) {
@@ -844,8 +1088,6 @@
     });
     const plot = element("div", "stat-cache");
     const canvas = element("canvas");
-    canvas.width = 490;
-    canvas.height = 94;
     canvas.setAttribute("aria-hidden", "true");
     const days = element("div", "stat-days");
     for (const [index, row] of rows.entries()) {
@@ -857,17 +1099,15 @@
     }
     plot.append(canvas, days);
     card.append(plot);
-    requestAnimationFrame(() => {
-      const ctx = canvas.isConnected && canvas.getContext("2d");
-      if (!ctx) return;
+    watchChart(canvas, (ctx, width, height) => {
       const colors = getComputedStyle(card);
-      const xAt = index => canvas.width * (index + .5) / rows.length;
-      const yAt = share => 89 - share * 84;
+      const xAt = index => width * (index + .5) / rows.length;
+      const yAt = share => height - 5 - share * (height - 10);
       ctx.strokeStyle = colors.getPropertyValue("--edge").trim();
       ctx.beginPath();
       for (const guide of [0, .5, 1]) {
         ctx.moveTo(0, yAt(guide));
-        ctx.lineTo(canvas.width, yAt(guide));
+        ctx.lineTo(width, yAt(guide));
       }
       ctx.stroke();
       ctx.fillStyle = ctx.strokeStyle = colors.getPropertyValue("--stats-input").trim();
@@ -976,12 +1216,20 @@
       controls.append(select);
       quotaCard.append(controls);
     }
-    const points = (snapshot.quotaHistory || []).filter(point => finite(point.time) &&
-      point.time >= start && finite(point.buckets?.[chartBucket]))
-      .map(point => [point.time, point.buckets[chartBucket]]).sort((a, b) => a[0] - b[0]);
-    chart(quotaCard, points, start, true);
+    const now = Date.now();
+    const samples = quotaTrendPoints(snapshot.quotaHistory || [], chartBucket, now);
+    if (samples.length) {
+      const rate = snapshot.quota?.stale ? null : hourlyQuotaRate(samples, now);
+      const value = rate === null ? t("trendRateUnknown") : rate.toLocaleString(locale(), {maximumFractionDigits:2}) + t("trendRateUnit");
+      quotaCard.append(element("div", "caption", t("trendRate") + " · " + value));
+    }
+    chart(quotaCard, samples.filter(point => point[0] >= start), start, true);
     layout.append(renderUsageStats(), period, tokenCard, quotaCard);
     body.append(layout);
+    for (const canvas of layout.querySelectorAll("canvas")) {
+      const {width, height} = canvas.getBoundingClientRect();
+      paintChart(canvas, width, height);
+    }
   }
 
   function syncTheme() {
@@ -1025,8 +1273,9 @@
     const clear = 8;
     const above = anchor.top - clear * 2;
     const below = innerHeight - anchor.bottom - clear * 2;
-    const placeAbove = above >= Math.min(panel.scrollHeight, 375) || above > below;
-    panel.style.maxHeight = Math.max(60, placeAbove ? above : below) + "px";
+    const preferredHeight = 668;
+    const placeAbove = above >= preferredHeight || above >= below;
+    panel.style.setProperty("--panel-height", Math.max(0, Math.min(preferredHeight, placeAbove ? above : below)) + "px");
     const width = panel.offsetWidth;
     const alignedLeft = host.hasAttribute("data-inline") ? anchor.left : anchor.right - width;
     panel.style.left = Math.max(clear, Math.min(alignedLeft, innerWidth - width - clear)) + "px";
@@ -1057,7 +1306,7 @@
     }
 
     const keyData = activeTab === "overview" ? [snapshot.quota, snapshot.session, snapshot.model, snapshot.activePool, snapshot.totals, snapshot.activity]
-      : activeTab === "history" ? [usageChart, Math.floor(Date.now() / 3600000), snapshot.stats, snapshot.history, snapshot.quotaHistory, groups().map(group => [group.id, group.buckets.map(bucket => bucket.id)])]
+      : activeTab === "history" ? [usageChart, Math.floor(Date.now() / 3600000), statsRevision, snapshot.quota?.stale, groups().map(group => [group.id, group.buckets.map(bucket => bucket.id)])]
       : snapshot.appUpdate;
     const signature = JSON.stringify([activeTab, settings, rangeDays, chartBucket, theme.hasAttribute("data-dark"), keyData]);
     if (force || signature !== lastBody) {
@@ -1066,9 +1315,11 @@
         focus?.hasAttribute("data-" + name));
       const focusValue = focusField ? focus.getAttribute("data-" + focusField) : null;
       const details = new Set([...body.querySelectorAll("details[open]")].map(item => item.dataset.detail));
-      const scrolled = panel.scrollTop;
+      const scrolled = body.scrollTop;
+      chartResize.disconnect();
       body.replaceChildren();
       if (activeTab === "overview") renderOverview();
+      else if (activeTab === "history" && !snapshot.stats) body.append(element("p", "muted", t("loadingStats")));
       else if (activeTab === "history") renderHistory();
       else renderSettings();
       setFooterNote(activeTab === "overview" ? t("selected") : activeTab === "settings" ? t("readOnly") : "");
@@ -1077,7 +1328,7 @@
         [...body.querySelectorAll("[data-" + focusField + "]")]
           .find(item => item.getAttribute("data-" + focusField) === focusValue)?.focus({preventScroll:true});
       }
-      panel.scrollTop = scrolled;
+      body.scrollTop = scrolled;
       lastBody = signature;
     }
     tick();
@@ -1105,10 +1356,15 @@
     const id = event.target.closest("[data-tab]")?.dataset.tab;
     if (!id) return;
     activeTab = id;
-    panel.scrollTop = 0;
+    body.scrollTop = 0;
     render(true);
   });
   body.addEventListener("click", event => {
+    if (event.target.closest("[data-retry]")) {
+      retryQueued = true;
+      render(true);
+      return;
+    }
     const chartId = event.target.closest("[data-usage-chart]")?.dataset.usageChart;
     if (chartId) {
       usageChart = chartId;
@@ -1189,8 +1445,31 @@
       render(true);
       return true;
     },
+    getDemand() {
+      const previous = snapshot.quotaHistory;
+      return {statsOpen: opened && activeTab === "history", needsStats: !snapshot.stats,
+        historySince: previous?.at(-1)?.time ?? null, historyEpoch: snapshot.quota?.accountEpoch ?? null,
+        retry: retryQueued};
+    },
     update(value) {
-      snapshot = value && typeof value === "object" ? value : {};
+      if (!value || typeof value !== "object") return;
+      let {quotaHistory = [], stats, history} = snapshot;
+      if (snapshot.quota?.accountEpoch !== value.quota?.accountEpoch) {
+        quotaHistory = [];
+        statsRevision++;
+      }
+      if (value.quotaPatch) {
+        const {replace, from, points} = value.quotaPatch;
+        quotaHistory = replace ? points : quotaHistory.filter(point => point.time >= from).concat(points);
+        statsRevision++;
+      }
+      if (value.stats) {
+        stats = value.stats;
+        history = value.history;
+        statsRevision++;
+      }
+      if (value.retryAcknowledged) retryQueued = false;
+      snapshot = {...value, stats, history, quotaHistory};
       render();
     },
     applySettings(value) {
@@ -1208,6 +1487,7 @@
     },
     dispose() {
       this.unmount();
+      chartResize.disconnect();
       resize.disconnect();
       listeners.abort();
       clearInterval(timer);

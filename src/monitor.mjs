@@ -6,10 +6,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { listPages, PageSession } from './cdp.mjs';
+import { quotaPatch } from './history-sync.mjs';
 import { locateDesktopPorts, selectQuotaGroup } from './quota.mjs';
 import { readDesktopQuota } from './renderer-quota.mjs';
 import { SessionStore } from './sessions.mjs';
-import { addQuotaSample, loadState, saveState } from './state.mjs';
+import { fallbackQuota, loadState, recordAccountQuota, saveState } from './state.mjs';
 import { readMohanActivity, translateMohanPost } from './activity.mjs';
 
 const stateDir = join(process.env.LOCALAPPDATA, 'AntigravityUsageMonitor');
@@ -65,8 +66,10 @@ async function monitor() {
   const updateAbort = new AbortController();
   const revision = createHash('sha256').update(uiScript).update(placement).digest('hex');
   const sessions = new Map();
-  let quota = null;
+  let quota = data.quotaAccounts[data.accountTag]?.reading ? fallbackQuota(data, null, null) : null;
   let quotaHistory = [];
+  let lastAccount = null;
+  let accountEpoch = 0;
   let activity = { status: 'syncing' };
   let nextActivityAt = 0;
   let activityTask;
@@ -77,12 +80,28 @@ async function monitor() {
   let nextQuotaAt = 0;
   let nextLogScanAt = 0;
   let quotaTask;
+  let quotaStartedAt = 0;
+  let retryScheduled = false;
   let refreshSeconds = data.settings?.refreshSeconds === 30 ? 30 : 60;
   let stopped = false;
   let lastCounts = '';
-  let lastSave = JSON.stringify(data);
+  let lastSave = { ...data };
+
+  function requestQuotaRetry() {
+    if (quotaTask) return;
+    retryScheduled = true;
+    nextQuotaAt = Math.min(nextQuotaAt, Math.max(Date.now(), quotaStartedAt + 5000));
+  }
+
+  function epochFor(accountKey) {
+    if (lastAccount !== accountKey) accountEpoch++;
+    lastAccount = accountKey;
+    return accountKey ? accountEpoch : null;
+  }
 
   async function refreshQuota() {
+    retryScheduled = false;
+    quotaStartedAt = Date.now();
     let portsVerified = false;
     try {
       const desktop = await locateDesktopPorts({ appPid, findDebugPort: true });
@@ -96,20 +115,17 @@ async function monitor() {
       portsVerified = true;
       const raw = await readDesktopQuota(desktop, debugPort);
       if (raw.hubPort) hubPorts = [raw.hubPort];
-      quota = publicQuota(raw);
       const accountKey = raw.accountKey;
-      if (accountKey) {
-        const history = data.accountTag === accountKey ? data.quotaHistory : [];
-        data.accountTag = accountKey;
-        data.quotaHistory = addQuotaSample(history, quota);
-        quotaHistory = data.quotaHistory;
-      } else {
-        quotaHistory = [];
-      }
+      quota = { ...publicQuota(raw), accountEpoch: epochFor(accountKey) };
+      quotaHistory = recordAccountQuota(data, accountKey, quota);
     } catch (error) {
       if (!portsVerified) hubPorts = [];
-      if (quota) quota = { ...quota, stale: true };
-      else quota = { groups: [], readAt: null, stale: true };
+      const reason = error.code === 'empty-quota' ? 'no-quota' :
+        ['app-offline', 'no-local-port', 'desktop-quota-unavailable', 'debug-port-mismatch'].includes(error.code)
+          ? 'not-ready' : 'read-failed';
+      quota = fallbackQuota(data, error.accountKey, reason);
+      quota.accountEpoch = epochFor(error.accountKey ?? null);
+      quotaHistory = error.accountKey ? data.quotaAccounts[error.accountKey]?.history ?? [] : [];
       if (error.code) console.log(`Quota unavailable (${error.code})`);
     } finally {
       const retrySeconds = hubPorts.length ? refreshSeconds : 5;
@@ -118,10 +134,11 @@ async function monitor() {
   }
 
   async function save() {
-    const serialized = JSON.stringify(data);
-    if (serialized === lastSave) return;
-    await saveState(stateDir, data);
-    lastSave = serialized;
+    if (lastSave.settings === data.settings && lastSave.quotaAccounts === data.quotaAccounts &&
+        lastSave.accountTag === data.accountTag) return;
+    const snapshot = { ...data };
+    await saveState(stateDir, snapshot);
+    lastSave = snapshot;
   }
 
   async function refreshActivity() {
@@ -172,6 +189,7 @@ async function monitor() {
     try {
       const installed = await session.evaluate('window.__antigravityUsageMonitor ? window.__antigravityUsagePlacement?.revision : null');
       if (installed !== revision) {
+        session.statsSignature = undefined;
         const settings = JSON.stringify(data.settings);
         await session.evaluate(`(() => {
           window.__antigravityUsagePlacement?.dispose?.();
@@ -186,22 +204,37 @@ async function monitor() {
 
       const view = await session.evaluate('window.__antigravityUsagePlacement.inspect()');
       if (!view) return { mounted: false, matched: false };
-      const local = sessionStore.snapshot(view.conversationId);
+      if (view.retry) requestQuotaRetry();
+      const statsOpen = view.ready && view.statsOpen === true;
+      const local = sessionStore.snapshot(view.conversationId, Date.now(), statsOpen);
       const model = view.model ?? local.session?.model ?? null;
       const selected = selectQuotaGroup(quota?.groups ?? [], model);
       const activePool = typeof selected === 'string' ? selected : selected?.id ?? null;
       const snapshot = {
         version,
         appUpdate,
-        quota: { ...(quota ?? { groups: [], readAt: null, stale: false }), nextAt: nextQuotaAt },
-        quotaHistory,
+        quota: { ...(quota ?? { groups: [], readAt: null, stale: false }), nextAt: nextQuotaAt, refreshing: retryScheduled || Boolean(quotaTask) },
+        retryAcknowledged: Boolean(view.retry),
         activity,
-        ...local,
+        session: local.session,
+        totals: local.totals,
         model,
         activePool,
       };
+      let statsSignature;
+      if (statsOpen) {
+        statsSignature = JSON.stringify([local.stats, local.history]);
+        if (view.needsStats || session.statsSignature !== statsSignature) {
+          snapshot.stats = local.stats;
+          snapshot.history = local.history;
+        }
+        const sameAccount = session.statsSignature !== undefined && (quota?.accountEpoch ?? null) === view.historyEpoch;
+        const patch = quotaPatch(quotaHistory, view.historySince, sameAccount);
+        if (patch) snapshot.quotaPatch = patch;
+      }
       const mounted = await session.evaluate(`window.__antigravityUsagePlacement.show(${JSON.stringify(view)}, ${JSON.stringify(snapshot)})`);
       if (mounted) {
+        if (statsOpen) session.statsSignature = statsSignature;
         const settings = await session.evaluate('window.__antigravityUsageMonitor.getSettings()');
         const current = JSON.stringify(settings);
         if (settings && current !== session.settings) {

@@ -171,3 +171,72 @@ test("an empty profile leaves metrics unavailable", async t => {
     stats: [],
   });
 });
+
+function varint(value) {
+  const bytes = [];
+  while (value >= 128) {
+    bytes.push((value % 128) + 128);
+    value = Math.floor(value / 128);
+  }
+  return [...bytes, value];
+}
+
+function message(field, bytes) {
+  return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
+}
+
+function speedMetadata(output, { owner = "a", elapsed = 2, seconds = epoch / 1000 } = {}) {
+  const timestamp = value => [8, ...varint(value), 16, ...varint(200000000)];
+  return Buffer.from([
+    ...message(1, timestamp(seconds)),
+    ...message(7, timestamp(seconds + elapsed)),
+    ...message(8, timestamp(seconds + 20)), // Step completion can include time after generation.
+    ...message(9, [24, ...varint(output)]),
+    ...message(20, message(4, Buffer.from(owner))),
+  ]);
+}
+
+test("speed reads only the matching completed model step, retries a late DB row and isolates conversations", async t => {
+  const { root, store } = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const db = new DatabaseSync(join(directory, "a.db"));
+  try {
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const insert = db.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?)");
+    const rows = [row("USER_INPUT", 0, -1), reply(1, 0, { output_tokens: 50, tool_calls: [{}] })];
+    await transcript(root, "a", rows);
+    await transcript(root, "b", rows);
+    await store.refresh();
+    assert.equal(store.snapshot("a", epoch).session.lastOutputSpeed, null);
+    insert.run(1, speedMetadata(50));
+    const collapsed = store.snapshot("a", epoch + 6000, false);
+    assert.equal(collapsed.session.lastOutputSpeed, 25);
+    assert.equal(collapsed.history, undefined);
+    assert.equal(collapsed.stats, undefined);
+    assert.equal(store.snapshot("b", epoch + 6000).session.lastOutputSpeed, null);
+
+    // A newer call in progress retains the last completed call's speed.
+    rows.push(reply(2, 1, { status: "RUNNING", output_tokens: undefined }));
+    await transcript(root, "a", rows);
+    await store.refresh();
+    assert.equal(store.snapshot("a", epoch).session.lastOutputSpeed, 25);
+    rows.push(reply(2, 1, { output_tokens: 150 }));
+    await transcript(root, "a", rows);
+    await store.refresh();
+    const seconds = epoch / 1000 + 60;
+    let now = epoch;
+    for (const invalid of [
+      speedMetadata(50, { seconds }), speedMetadata(150), speedMetadata(150, { seconds, owner: "b" }),
+      speedMetadata(150, { seconds, elapsed: 0 }), Buffer.from([0xff, 0x80]),
+    ]) {
+      insert.run(2, invalid);
+      assert.equal(store.snapshot("a", now).session.lastOutputSpeed, null);
+      now += 6000;
+    }
+    insert.run(2, speedMetadata(150, { seconds, elapsed: 3 }));
+    assert.equal(store.snapshot("a", now).session.lastOutputSpeed, 50);
+  } finally {
+    db.close();
+  }
+});

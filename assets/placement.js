@@ -79,7 +79,8 @@
   window.__antigravityUsagePlacement = {
     inspect() {
       const { slot, conversationId, model } = inspect();
-      return { ready: Boolean(slot), conversationId, model };
+      const demand = window.__antigravityUsageMonitor?.getDemand();
+      return { ready: Boolean(slot), conversationId, model, ...demand };
     },
     show(expected, snapshot) {
       const monitor = window.__antigravityUsageMonitor;

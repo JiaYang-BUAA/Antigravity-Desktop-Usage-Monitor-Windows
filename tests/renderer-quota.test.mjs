@@ -5,6 +5,25 @@ import { runInNewContext } from 'node:vm';
 import { normalizeQuota } from '../src/quota.mjs';
 import { captureDesktopQuota } from '../src/renderer-quota.mjs';
 
+test('distinguishes an empty response from a failed refresh and retains the account fingerprint', async () => {
+  const scope = 'S-1-5-21-100-200-300-1001';
+  const core = {
+    cloudCodeService: { async retrieveUserQuotaSummary() { return {}; } },
+    authService: { _lsClient: { async getUserStatus() { return { userStatus: { email: 'sample@example.invalid' } }; } } },
+  };
+  const el = { '__reactFiber$fixture': { dependencies: { firstContext: { memoizedValue: { core } } } } };
+  const capture = () => runInNewContext(`(${captureDesktopQuota})(${JSON.stringify(scope)})`, {
+    document: { querySelector: () => el }, TextEncoder, crypto: webcrypto,
+  });
+  const empty = await capture();
+  assert.equal(empty.error, 'empty-quota');
+  assert.match(empty.accountKey, /^[a-f\d]{64}$/);
+  core.cloudCodeService.retrieveUserQuotaSummary = async () => { throw new Error('offline'); };
+  const failed = await capture();
+  assert.equal(failed.error, 'request-failed');
+  assert.equal(failed.accountKey, empty.accountKey);
+});
+
 test('reads the desktop protobuf quota and preserves the existing account fingerprint', async () => {
   const scope = 'S-1-5-21-100-200-300-1001';
   const email = ' Owner@example.invalid ';

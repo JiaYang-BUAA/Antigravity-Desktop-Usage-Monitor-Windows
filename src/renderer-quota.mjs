@@ -54,8 +54,13 @@ export async function captureDesktopQuota(accountScope) {
     }
   }
 
-  const raw = await services.cloudCodeService.retrieveUserQuotaSummary(false);
-  if (!Array.isArray(raw?.response?.groups)) return null;
+  let raw;
+  try {
+    raw = await services.cloudCodeService.retrieveUserQuotaSummary(false);
+  } catch {
+    return { error: 'request-failed', ...await accountInfo() };
+  }
+  if (!Array.isArray(raw?.response?.groups)) return { error: 'empty-quota', ...await accountInfo() };
   const response = {
     groups: raw.response.groups.map(group => ({
       groupId: group.groupId,
@@ -78,26 +83,33 @@ export async function captureDesktopQuota(accountScope) {
 export async function readDesktopQuota(desktop, debugPort = desktop.debugPort) {
   if (desktop.legacyQuota) return readQuota({ appPid: desktop.appPid });
   if (debugPort) {
+    let failure;
     for (const target of await listPages(debugPort, desktop.ports)) {
       const page = new PageSession(target);
       try {
         const expression = `(${captureDesktopQuota})(${JSON.stringify(desktop.accountScope)})`;
         const payload = await page.evaluate(expression, { awaitPromise: true, timeoutMs: 9000 });
         if (!payload) continue;
-        return {
-          ...normalizeQuota(payload),
-          hubPort: Number(new URL(target.url).port),
-          accountKey: typeof payload.accountKey === 'string' && /^[a-f\d]{64}$/.test(payload.accountKey)
-            ? payload.accountKey : null,
-          planName: typeof payload.planName === 'string' ? payload.planName : null,
-        };
-      } catch (error) {
-        if (error.code === 'empty-quota') throw error;
+        const accountKey = typeof payload.accountKey === 'string' && /^[a-f\d]{64}$/.test(payload.accountKey)
+          ? payload.accountKey : null;
+        try {
+          if (payload.error === 'request-failed') throw Object.assign(new Error('Quota request failed.'), { code: payload.error });
+          return {
+            ...normalizeQuota(payload),
+            hubPort: Number(new URL(target.url).port),
+            accountKey,
+            planName: typeof payload.planName === 'string' ? payload.planName : null,
+          };
+        } catch (error) {
+          failure = Object.assign(error, { accountKey });
+        }
+      } catch {
         // Another Antigravity window may be ready even when this one is loading.
       } finally {
         page.close();
       }
     }
+    if (failure) throw failure;
   }
   throw Object.assign(new Error('The Antigravity desktop quota view is unavailable.'), {
     code: 'desktop-quota-unavailable',
