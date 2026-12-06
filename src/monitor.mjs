@@ -70,7 +70,8 @@ async function monitor() {
   let quotaHistory = [];
   let lastAccount = null;
   let accountEpoch = 0;
-  let activity = { status: 'syncing' };
+  let activity = data.activityPost ? {status:'stale', post:data.activityPost} : {status:'syncing'};
+  let activityRetryMs = 15_000;
   let nextActivityAt = 0;
   let activityTask;
   let appUpdate = null;
@@ -86,6 +87,13 @@ async function monitor() {
   let stopped = false;
   let lastCounts = '';
   let lastSave = { ...data };
+  let viewChanged = false;
+  let wakeOnViewChange;
+
+  function requestViewRefresh() {
+    viewChanged = true;
+    wakeOnViewChange?.();
+  }
 
   function requestQuotaRetry() {
     if (quotaTask) return;
@@ -135,7 +143,7 @@ async function monitor() {
 
   async function save() {
     if (lastSave.settings === data.settings && lastSave.quotaAccounts === data.quotaAccounts &&
-        lastSave.accountTag === data.accountTag) return;
+        lastSave.accountTag === data.accountTag && lastSave.activityPost === data.activityPost) return;
     const snapshot = { ...data };
     await saveState(stateDir, snapshot);
     lastSave = snapshot;
@@ -143,20 +151,30 @@ async function monitor() {
 
   async function refreshActivity() {
     try {
-      const post = await readMohanActivity();
+      let post = await readMohanActivity();
+      activityRetryMs = 15_000;
+      nextActivityAt = Date.now() + 5 * 60_000;
       if (activity.post?.postedAt > post.postedAt) {
         activity = { ...activity, status: 'stale' };
       } else {
-        if (activity.post?.id === post.id && activity.post.text === post.text) {
-          post.textZh = activity.post.textZh;
+        if (data.activityPost?.id === post.id && data.activityPost.text === post.text &&
+            data.activityPost.postedAt === post.postedAt) {
+          post = data.activityPost;
         }
+        data.activityPost = post;
         activity = { status: 'ready', post };
-        post.textZh ??= await translateMohanPost(post.text).catch(() => null);
+        if (!post.textZh) {
+          const textZh = await translateMohanPost(post.text).catch(() => null);
+          if (textZh) {
+            data.activityPost = {...post, textZh};
+            activity = {status:'ready', post:data.activityPost};
+          }
+        }
       }
     } catch {
       activity = { ...activity, status: activity.post ? 'stale' : 'unavailable' };
-    } finally {
-      nextActivityAt = Date.now() + 5 * 60 * 1000;
+      nextActivityAt = Date.now() + activityRetryMs;
+      activityRetryMs = Math.min(activityRetryMs * 2, 5 * 60_000);
     }
   }
 
@@ -185,6 +203,8 @@ async function monitor() {
     if (!session) {
       session = new PageSession(target);
       sessions.set(target.id, session);
+      // Older renderers can keep using the regular refresh if the binding is unavailable.
+      await session.watchViewChanges(requestViewRefresh).catch(() => {});
     }
     try {
       const installed = await session.evaluate('window.__antigravityUsageMonitor ? window.__antigravityUsagePlacement?.revision : null');
@@ -254,6 +274,8 @@ async function monitor() {
   process.on('SIGTERM', () => { stopped = true; });
   try {
     while (!stopped && healthyProcess(appPid)) {
+      const cycleStarted = Date.now();
+      viewChanged = false;
       if (!quotaTask && Date.now() >= nextQuotaAt) {
         quotaTask = refreshQuota().finally(() => { quotaTask = null; });
       }
@@ -290,7 +312,16 @@ async function monitor() {
       if (nextRefreshSeconds !== refreshSeconds) nextQuotaAt = Date.now();
       refreshSeconds = nextRefreshSeconds;
       await save();
-      await sleep(1500);
+      if (!viewChanged) {
+        await new Promise(resolve => {
+          const timer = setTimeout(resolve, 1500);
+          wakeOnViewChange = () => { clearTimeout(timer); resolve(); };
+        });
+        wakeOnViewChange = undefined;
+      }
+      // Coalesce rapid navigation. Each pass still reads the actual mounted view.
+      const wait = 100 - (Date.now() - cycleStarted);
+      if (viewChanged && wait > 0) await sleep(wait);
     }
   } finally {
     updateAbort.abort();

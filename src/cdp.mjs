@@ -71,6 +71,11 @@ export class PageSession {
       if (typeof data !== 'string') return;
       let message;
       try { message = JSON.parse(data); } catch { return; }
+      if (message.method === 'Runtime.bindingCalled' &&
+          message.params?.name === '__antigravityMonitorViewChanged' && message.params.payload === '') {
+        this.onViewChange?.();
+        return;
+      }
       const callback = this.pending.get(message.id);
       if (!callback) return;
       if (message.error) callback.reject(new Error('DevTools command failed'));
@@ -78,13 +83,11 @@ export class PageSession {
     });
   }
 
-  async evaluate(expression, { awaitPromise = false, timeoutMs = 3500 } = {}) {
+  async command(method, params, timeoutMs = 3500) {
     await this.ready;
     if (this.socket.readyState !== WebSocket.OPEN) throw new Error('DevTools connection closed');
     const id = ++this.nextId;
-    const origin = JSON.stringify(this.origin);
-    const guarded = `location.origin === ${origin} ? (${expression}) : null`;
-    const response = await new Promise((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => complete(reject, new Error('DevTools command timed out')), timeoutMs);
       const complete = (callback, value) => {
         clearTimeout(timeout);
@@ -96,15 +99,21 @@ export class PageSession {
         reject: error => complete(reject, error),
       });
       try {
-        this.socket.send(JSON.stringify({
-          id,
-          method: 'Runtime.evaluate',
-          params: { expression: guarded, returnByValue: true, awaitPromise },
-        }));
+        this.socket.send(JSON.stringify({id, method, params}));
       } catch (error) {
         complete(reject, error);
       }
     });
+  }
+
+  async watchViewChanges(callback) {
+    await this.command('Runtime.addBinding', {name:'__antigravityMonitorViewChanged'});
+    this.onViewChange = callback;
+  }
+
+  async evaluate(expression, { awaitPromise = false, timeoutMs = 3500 } = {}) {
+    const guarded = `location.origin === ${JSON.stringify(this.origin)} ? (${expression}) : null`;
+    const response = await this.command('Runtime.evaluate', {expression:guarded, returnByValue:true, awaitPromise}, timeoutMs);
     if (response.exceptionDetails) throw new Error('Monitor renderer could not evaluate');
     return response.result?.value ?? null;
   }

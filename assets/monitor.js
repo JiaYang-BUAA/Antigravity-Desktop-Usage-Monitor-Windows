@@ -102,6 +102,8 @@
     "*,*::before,*::after { box-sizing:border-box; }",
     ".theme { --fallback-bg:#fff; --fallback-ink:#18181b; --fallback-gray:#3f3f46; color-scheme:light; }",
     ".theme[data-dark] { --fallback-bg:#202023; --fallback-ink:#f4f4f5; --fallback-gray:#d4d4d8; color-scheme:dark; }",
+    ".theme { --usage-blue:#306fba; --quota-teal:#087857; --local-gold:#976710; --activity-coral:#ac5047; --amber:#a34f07; }",
+    ".theme[data-dark] { --usage-blue:#8dbdf7; --quota-teal:#74cfad; --local-gold:#e8c173; --activity-coral:#eea79c; --amber:#ffc180; }",
     ".theme { --bg:var(--card,var(--fallback-bg)); --ink:var(--foreground,var(--fallback-ink)); --gray:var(--secondary-foreground,var(--fallback-gray)); --quiet:var(--muted-foreground,var(--gray)); --surface:var(--muted,color-mix(in srgb,var(--ink) 4%,transparent)); --hover:var(--secondary,color-mix(in srgb,var(--ink) 8%,transparent)); --edge:var(--card-border,var(--border,color-mix(in srgb,var(--ink) 12%,transparent))); }",
     ".theme { --regular:var(--font-weight-normal,400); --medium:var(--font-weight-medium,500); --semibold:var(--font-weight-semibold,600); --ok:color-mix(in srgb,var(--success,#58983f) 75%,var(--ink)); --caution:color-mix(in srgb,var(--warning,#ac830b) 75%,var(--ink)); }",
     ".theme { color:var(--ink); font-family:var(--font-sans,inherit); font-size:13px; font-weight:var(--regular); line-height:1.45; font-variant-numeric:tabular-nums; min-width:0; max-width:100%; }",
@@ -109,9 +111,9 @@
     "button,select { background:var(--surface); border:1px solid var(--edge); border-radius:var(--radius-lg,8px); cursor:pointer; }",
     "button:hover,select:hover { background:var(--hover); }",
     "button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible { outline:2px solid var(--gray); outline-offset:2px; }",
-    ".trigger { --trigger-text:color-mix(in srgb,var(--quiet) 85%,var(--gray)); display:flex; align-items:center; justify-content:flex-start; min-height:28px; max-width:100%; gap:5px; padding:2px 7px; color:color-mix(in srgb,var(--trigger-text) var(--text-strength,92%),var(--background,var(--bg))); font-size:12px; line-height:16px; text-align:start; border-radius:9999px; border-color:transparent; background:transparent; }",
-    '.trigger[data-text-tone="lighter"] { --text-strength:84%; }',
-    '.trigger[data-text-tone="darker"] { --text-strength:100%; }',
+    ".trigger { --trigger-text:color-mix(in srgb,var(--quiet) 85%,var(--gray)); display:flex; align-items:center; justify-content:flex-start; min-height:28px; max-width:100%; gap:5px; padding:2px 7px; color:color-mix(in srgb,var(--trigger-text) 92%,var(--background,var(--bg))); font-size:12px; line-height:16px; text-align:start; border-radius:9999px; border-color:transparent; background:transparent; }",
+    '.trigger[data-text-tone="lighter"] { color:color-mix(in srgb,var(--trigger-text) 72%,var(--background,var(--bg))); }',
+    '.trigger[data-text-tone="darker"] { color:color-mix(in srgb,var(--trigger-text) 65%,var(--ink)); }',
     ".trigger[aria-expanded=true] { background:var(--hover); }",
     ".items { display:flex; flex-wrap:wrap; gap:2px 8px; justify-content:flex-end; min-width:0; }",
     ".item { display:inline-flex; align-items:baseline; gap:4px; white-space:nowrap; }",
@@ -125,6 +127,7 @@
     ".ring::before { content:''; position:absolute; left:4px; top:1px; height:4px; width:1px; background:var(--gray); transform:rotate(var(--angle,0deg)); transform-origin:center bottom; }",
     ".panel { position:fixed; inset:auto; margin:0; width:min(552px,calc(100vw - 16px)); height:var(--panel-height); max-height:calc(100vh - 16px); z-index:2147483647; padding:0; background:var(--bg); color:var(--ink); border:1px solid var(--edge); border-radius:var(--card-radius,12px); box-shadow:var(--shadow-lg,0 10px 28px rgb(0 0 0 / .15)); overflow:hidden; text-align:start; }",
     ".panel:not([hidden]) { display:grid; grid-template-rows:auto minmax(0,1fr) auto; }",
+    ".panel { --wash:color-mix(in srgb,var(--usage-blue) 6%,var(--bg)); --tab-fill:color-mix(in srgb,var(--quota-teal) 16%,var(--bg)); }",
     "header { background:var(--bg); padding:9px 12px 7px; border-bottom:1px solid var(--edge); }",
     ".line,.tabs,.row,.section-head,.history-controls { display:flex; align-items:center; gap:7px; }",
     ".line,.row,.section-head { justify-content:space-between; }",
@@ -132,14 +135,19 @@
     ".close { height:27px; min-width:27px; font-size:17px; line-height:1; padding:0 5px 2px; }",
     ".tabs { gap:4px; margin-top:5px; }",
     ".tab,.range { min-height:27px; padding:2px 8px; border-color:transparent; color:var(--gray); background:transparent; }",
-    ".tab[aria-pressed=true],.range[aria-pressed=true] { color:var(--gray); background:var(--hover); font-weight:var(--semibold); }",
-    ".body { padding:10px 12px 11px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }",
+    ".tab:hover,.range:hover { background:var(--wash); }",
+    ".tab[aria-pressed=true],.range[aria-pressed=true] { color:var(--ink); background:var(--tab-fill); font-weight:var(--semibold); }",
+    ".body { background:var(--wash); padding:10px 12px 11px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }",
     ".footer { display:flex; align-items:baseline; gap:10px; padding:3px 12px 7px; background:var(--bg); color:var(--quiet); font-size:11.5px; }",
     ".footer-note { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }",
     ".credit { margin-inline-start:auto; white-space:nowrap; font-size:10.5px; }",
     ".columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; align-items:start; }",
     ".stack { display:grid; gap:9px; }",
-    ".section { padding:8px 9px; border:1px solid var(--edge); border-radius:var(--radius-lg,8px); background:var(--surface); min-width:0; }",
+    ".section { padding:8px 9px; border:1px solid var(--edge); border-radius:var(--radius-lg,8px); background:var(--bg); min-width:0; }",
+    ".section.usage { --card-accent:var(--usage-blue); } .section.quota { --card-accent:var(--quota-teal); }",
+    ".section.local { --card-accent:var(--local-gold); } .section.activity { --card-accent:var(--activity-coral); }",
+    ".section:is(.usage,.quota,.local,.activity) { background:color-mix(in srgb,var(--card-accent) 10%,var(--bg)); border-color:color-mix(in srgb,var(--card-accent) 29%,var(--bg)); }",
+    ".section-head { color:color-mix(in srgb,var(--card-accent,var(--ink)) 84%,var(--ink)); }",
     ".section-head { margin:0 0 4px; font-size:13px; font-weight:var(--semibold); }",
     ".subhead { color:var(--quiet); font-size:12px; margin:0 0 3px; overflow-wrap:anywhere; }",
     ".group { border-top:1px solid var(--edge); padding-top:6px; margin-top:6px; }",
@@ -154,12 +162,13 @@
     ".state.synced { color:var(--ok); } .state.stale { color:var(--caution); }",
     ".activity-text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:8; overflow:hidden; overflow-wrap:anywhere; font-size:12px; margin:6px 0; }",
     ".activity-footer { flex-wrap:wrap; margin-top:4px; }",
-    ".activity-footer a { color:var(--gray); text-underline-offset:2px; }",
+    ".activity-footer a { color:color-mix(in srgb,var(--activity-coral) 84%,var(--ink)); text-underline-offset:2px; }",
     ".row:has(.time-values) .option { flex:none; }",
     ".time-values { display:flex; justify-content:flex-end; flex-wrap:wrap; align-items:baseline; gap:1px 5px; min-width:0; }",
     ".timestamp { color:var(--quiet); font-size:10.5px; font-weight:var(--regular); }",
-    ".track { width:100%; height:3px; border-radius:5px; background:var(--hover); overflow:hidden; margin-bottom:4px; }",
-    ".track span { display:block; height:100%; background:var(--gray); }",
+    ".track { --bar:var(--quota-teal); width:100%; height:3px; border-radius:5px; background:color-mix(in srgb,var(--bar) 16%,var(--bg)); overflow:hidden; margin-bottom:4px; }",
+    ".track.low { --bar:var(--amber); } .row:has(+ .track.low) .row-value { color:var(--amber); }",
+    ".track span { display:block; height:100%; border-radius:inherit; background:var(--bar); }",
     ".caption { margin:8px 0 1px; }",
     ".config { display:grid; gap:6px; } .config .line { min-height:29px; }",
     "select { min-height:27px; padding:2px 4px; max-width:100%; }",
@@ -167,9 +176,8 @@
     ".chart { contain:size; width:100%; aspect-ratio:520/146; min-height:90px; display:block; }",
     ".trend-plot { position:relative; } .trend-plot canvas { cursor:crosshair; border-radius:3px; }",
     ".trend-plot canvas:focus-visible { outline:2px solid var(--gray); outline-offset:1px; }",
-    ".trend-marker { position:absolute; width:9px; height:9px; border:2px solid var(--gray); border-radius:50%; background:var(--bg); transform:translate(-50%,-50%); pointer-events:none; }",
-    ".stats-card { --stats-cache:#5079ae; --stats-input:#427f69; --stats-output:#a16b37; }",
-    ".theme[data-dark] .stats-card { --stats-cache:#90add8; --stats-input:#78bba0; --stats-output:#d9ab7a; }",
+    ".trend-marker { position:absolute; width:9px; height:9px; border:2px solid var(--quota-teal); border-radius:50%; background:var(--bg); transform:translate(-50%,-50%); pointer-events:none; }",
+    ".section.stats-card { background:var(--bg); --stats-cache:var(--usage-blue); --stats-input:var(--quota-teal); --stats-output:var(--activity-coral); }",
     ".stats-controls { margin:2px 0 6px; border-bottom:1px solid var(--edge); padding-bottom:4px; gap:4px; }",
     ".stats-controls .range { border-radius:6px; padding-inline:6px; font-size:11.5px; }",
     ".stats-plot { min-height:180px; }",
@@ -557,6 +565,7 @@
       : activity?.status === "unavailable" ? "activityUnavailable" : "syncing";
     const card = section(t("accountActivity"),
       activity?.status === "ready" ? null : element("span", "state", t(status)));
+    card.classList.add("activity");
     card.append(element("p", "subhead", "Varun Mohan · @_mohansolo"));
 
     const post = /^\d{10,22}$/.test(activity?.post?.id) ? activity.post : null;
@@ -585,10 +594,12 @@
     const columns = element("div", "columns");
     const stack = element("div", "stack");
     const sessionCard = section(t("session"));
+    sessionCard.classList.add("usage");
     if (!snapshot.session) sessionCard.append(element("p", "muted", t("noSession")));
     if (snapshot.session?.partial) sessionCard.append(element("p", "muted", t("partial")));
     sessionCard.append(...sessionMetrics().map(entry => row(entry)));
     const localCard = section(t("local"));
+    localCard.classList.add("local");
     localCard.append(...localMetrics().map(entry => row(entry)));
     stack.append(sessionCard, localCard, renderActivity());
 
@@ -597,6 +608,7 @@
     const status = element("span", "state " + state, t(state));
     status.setAttribute("role", "status");
     const quotaCard = section(t("quotas"), status);
+    quotaCard.classList.add("quota");
     if (snapshot.quota?.stale || snapshot.quota?.error) {
       const retryLine = element("div", "line");
       retryLine.append(element("span", "caption", t(snapshot.quota.error || "read-failed")));
@@ -619,6 +631,7 @@
         card.append(row(bucketMetric(group, bucket)));
         if (finite(bucket.remaining)) {
           const track = element("div", "track");
+          track.classList.toggle("low", bucket.remaining <= .10);
           track.setAttribute("aria-hidden", "true");
           const fill = element("span");
           fill.style.width = Math.max(0, Math.min(1, bucket.remaining)) * 100 + "%";
@@ -834,7 +847,7 @@
     context.textAlign = "right";
     context.fillText(time(end, rangeDays !== 1), xMax, H - 4);
     if (trend) {
-      context.strokeStyle = color("--gray");
+      context.strokeStyle = color("--quota-teal");
       context.lineWidth = 2;
       context.lineJoin = "round";
       context.lineCap = "round";
@@ -850,7 +863,7 @@
         }
       }
       context.stroke();
-      context.fillStyle = color("--gray");
+      context.fillStyle = color("--quota-teal");
       for (const [at, value, change] of points) {
         if (!change.reset && !(change.delta > 0)) continue;
         const x = getX(at), y = getY(value);
@@ -863,7 +876,7 @@
       }
       return {xMin, xMax, getX, getY, end};
     }
-    context.fillStyle = color("--gray");
+    context.fillStyle = color("--usage-blue");
     const width = Math.max(3, Math.min(22, (xMax - xMin) / (rangeDays === 1 ? 25 : rangeDays + 1) - 4));
     for (const point of points) {
       const x = Math.min(xMax - width, getX(point[0]));
@@ -1130,7 +1143,7 @@
 
   function renderUsageStats() {
     const card = section(t("weeklyStats"));
-    card.classList.add("stats-card");
+    card.classList.add("stats-card", "local");
     const selector = element("div", "history-controls stats-controls");
     selector.setAttribute("role", "group");
     selector.setAttribute("aria-label", t("weeklyStats"));
@@ -1194,8 +1207,10 @@
     }
     const start = rangeStart();
     const tokenCard = section(t("tokens"));
+    tokenCard.classList.add("usage");
     chart(tokenCard, historyTokens(snapshot.history || [], start), start, false);
     const quotaCard = section(t("remaining"));
+    quotaCard.classList.add("quota");
 
     const buckets = new Map();
     for (const group of groups()) {
@@ -1432,6 +1447,11 @@
   const timer = setInterval(tick, 1000);
 
   window[key] = {
+    prepareContext(model) {
+      setOpen(false);
+      snapshot = {...snapshot, session:null, model, activePool:model && model === snapshot.model ? snapshot.activePool : null};
+      render();
+    },
     mount(anchor, position = "beforebegin", { inline = false } = {}) {
       if (!(anchor instanceof Element) || !anchor.isConnected || anchor === host || host.contains(anchor)) return false;
       if (!["beforebegin", "afterbegin", "beforeend", "afterend"].includes(position)) return false;

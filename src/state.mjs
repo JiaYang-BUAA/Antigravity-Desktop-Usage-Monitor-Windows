@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { cachedMohanPost } from './activity.mjs';
 
 const retentionMs = 31 * 24 * 60 * 60 * 1000;
 const intervalMs = 5 * 60 * 1000;
@@ -91,11 +92,11 @@ export async function loadState(directory) {
     }
     return {
       settings: file?.settings && typeof file.settings === 'object' && !Array.isArray(file.settings) ? file.settings : null,
-      quotaAccounts, accountTag,
+      quotaAccounts, accountTag, activityPost: cachedMohanPost(file?.activityPost),
     };
   } catch (error) {
     if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
-    return { settings: null, quotaAccounts: {}, accountTag: null };
+    return { settings: null, quotaAccounts: {}, accountTag: null, activityPost: null };
   }
 }
 

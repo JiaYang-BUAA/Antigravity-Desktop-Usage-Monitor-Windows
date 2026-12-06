@@ -52,7 +52,7 @@ Windows-only, unofficial quota and token monitor for the Google Antigravity desk
 
 监视器连接本机 Antigravity 进程持有的回环端口。新版通过桌面窗口现有的额度服务读数，旧版通过随包证书验证的本机语言服务器读数。监视器将配置、额度快照历史和本机作用域内的账户哈希保存到 `%LOCALAPPDATA%\AntigravityUsageMonitor`。运行时无需单独设置 API Key。
 
-账号动态每 5 分钟读取一次 [公开 RSS](https://teapawt.org/_mohansolo/rss)。请求无需登录，也不携带本机用量或账户信息。暂时无法更新时显示当前运行期间最近一次成功读取的动态。
+账号动态每 5 分钟读取一次[公开 RSS](https://teapawt.org/_mohansolo/rss)。请求无需登录，也不携带本机用量或账户信息。最近一次读到的帖文及其已有中文译文会保存在本机。重启时先显示上次的动态，连接恢复后再更新。请求失败后从 15 秒开始重试，间隔逐步延长至 5 分钟。
 
 动态翻译通过 MyMemory 完成，请求只含该条公开帖文的摘要。翻译服务不可用时显示原文。
 
