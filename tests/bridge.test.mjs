@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { listPages, selectPages } from '../src/cdp.mjs';
+import { listPages, PageSession, selectPages } from '../src/cdp.mjs';
 import { addQuotaSample } from '../src/state.mjs';
 
 test('rejects a process-wide proxy without a loopback bypass before CDP connects', async () => {
@@ -30,6 +30,7 @@ test('only attaches to verified local Hub targets', () => {
     webSocketDebuggerUrl: 'ws://127.0.0.1:12341/devtools/page/ABC',
   };
   const targets = [
+    null,
     allowed,
     { ...allowed, type: 'iframe' },
     { ...allowed, url: 'https://example.com:12340/' },
@@ -39,6 +40,35 @@ test('only attaches to verified local Hub targets', () => {
     { ...allowed, webSocketDebuggerUrl: 'ws://127.0.0.1:12341/devtools/page/ABC?redirect=1' },
   ];
   assert.deepEqual(selectPages(targets, 12341, [12340]), [allowed]);
+});
+
+test('a page closing during connect or evaluation releases pending work immediately', async t => {
+  class Socket extends EventTarget {
+    static OPEN = 1;
+    static CLOSING = 2;
+    readyState = 0;
+    open() { this.readyState = 1; this.dispatchEvent(new Event('open')); }
+    close() { this.readyState = 3; this.dispatchEvent(new Event('close')); }
+    send() { this.dispatchEvent(new MessageEvent('message', { data: 'null' })); }
+  }
+  const saved = globalThis.WebSocket;
+  globalThis.WebSocket = Socket;
+  t.after(() => { globalThis.WebSocket = saved; });
+  const target = { url: 'https://127.0.0.1:12340/' };
+  const early = new PageSession(target);
+  const connecting = early.evaluate('true');
+  early.close();
+  await assert.rejects(connecting, /connection failed/);
+  const page = new PageSession(target);
+  page.socket.open();
+  assert.equal(page.connected, true);
+  const evaluation = page.evaluate('true');
+  await Promise.resolve();
+  assert.equal(page.pending.size, 1);
+  page.close();
+  await assert.rejects(evaluation, /disconnected/);
+  assert.equal(page.pending.size, 0);
+  assert.equal(page.closed, true);
 });
 
 test('samples successful quota, preserves zero and records reset changes', () => {

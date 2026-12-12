@@ -15,7 +15,7 @@ function requireLocalConnection() {
 export function selectPages(targets, debugPort, hubPorts) {
   const ports = new Set(hubPorts.map(Number));
   return targets.filter(target => {
-    if (target.type !== 'page' || typeof target.id !== 'string') return false;
+    if (target?.type !== 'page' || typeof target.id !== 'string') return false;
     try {
       const page = new URL(target.url);
       const socket = new URL(target.webSocketDebuggerUrl);
@@ -58,10 +58,12 @@ export class PageSession {
         clearTimeout(timeout);
         resolve();
       }, { once: true });
-      this.socket.addEventListener('error', () => {
+      const failed = () => {
         clearTimeout(timeout);
         reject(new Error('DevTools connection failed'));
-      }, { once: true });
+      };
+      this.socket.addEventListener('error', failed, { once: true });
+      this.socket.addEventListener('close', failed, { once: true });
     });
     this.socket.addEventListener('close', () => {
       for (const callback of this.pending.values()) callback.reject(new Error('DevTools disconnected'));
@@ -71,6 +73,7 @@ export class PageSession {
       if (typeof data !== 'string') return;
       let message;
       try { message = JSON.parse(data); } catch { return; }
+      if (!message || typeof message !== 'object') return;
       if (message.method === 'Runtime.bindingCalled' &&
           message.params?.name === '__antigravityMonitorViewChanged' && message.params.payload === '') {
         this.onViewChange?.();
@@ -83,9 +86,17 @@ export class PageSession {
     });
   }
 
+  get connected() {
+    return this.socket.readyState === WebSocket.OPEN;
+  }
+
+  get closed() {
+    return this.socket.readyState >= WebSocket.CLOSING;
+  }
+
   async command(method, params, timeoutMs = 3500) {
     await this.ready;
-    if (this.socket.readyState !== WebSocket.OPEN) throw new Error('DevTools connection closed');
+    if (!this.connected) throw new Error('DevTools connection closed');
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => complete(reject, new Error('DevTools command timed out')), timeoutMs);

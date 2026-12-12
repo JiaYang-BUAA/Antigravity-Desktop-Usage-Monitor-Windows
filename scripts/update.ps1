@@ -79,10 +79,35 @@ $network = @{
     ConnectionTimeoutSeconds = 10
     OperationTimeoutSeconds = 15
 }
-$response = Invoke-WebRequest @network -MaximumRedirection 0 -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{
+$response = Invoke-WebRequest @network -MaximumRedirection 0 -SkipHttpErrorCheck -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{
     Accept = 'application/vnd.github+json'
     'X-GitHub-Api-Version' = '2022-11-28'
 }
+if ($response.StatusCode -eq 429 -or ($response.StatusCode -eq 403 -and
+    (($response.Headers['X-RateLimit-Remaining'] -join '') -eq '0' -or $response.Headers['Retry-After']))) {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $retryAt = $now + 60
+    $reset = $response.Headers['X-RateLimit-Reset'] -join ''
+    $delay = $response.Headers['Retry-After'] -join ''
+    if ($reset -match '^\d{1,11}$') { $retryAt = [Math]::Max($retryAt, [long]$reset + 2) }
+    if ($delay -match '^\d{1,8}$') { $retryAt = [Math]::Max($retryAt, $now + [long]$delay) }
+
+    # The official redirect can confirm the installed version. Downloads still
+    # require the API's exact asset URL, size and SHA-256 below.
+    $latest = $null
+    try {
+        $latest = Invoke-WebRequest @network -Method Head -Uri "https://github.com/$repo/releases/latest" `
+            -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+    } catch { Write-Verbose 'GitHub release page unavailable.' }
+    if ($latest.StatusCode -in 301,302,307,308 -and
+        ($latest.Headers.Location -join '') -ceq "https://github.com/$repo/releases/tag/v$CurrentVersion") {
+        '{"status":"current"}'
+    } else {
+        @{status = 'rate-limited'; nextCheckAt = $retryAt * 1000L} | ConvertTo-Json -Compress
+    }
+    return
+}
+if ($response.StatusCode -ne 200) { throw 'Could not retrieve GitHub release metadata.' }
 $release = $response.Content | ConvertFrom-Json
 if ($release.draft -ne $false -or $release.prerelease -ne $false -or $release.tag_name -cnotmatch '^v([0-9]+\.[0-9]+\.[0-9]+)$') {
     throw 'Expected a stable GitHub release.'

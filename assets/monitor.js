@@ -8,13 +8,14 @@
   const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", autoUpdate: true, lowQuotaAlert: false, selected: ["weekRemaining", "totalTokens"]};
 
   const labels = {
-    lastOutputSpeed: ["上次输出速度", "Last output speed"],
+    lastOutputSpeed: ["输出速度", "Last output speed"],
     lowQuotaAlert: ["额度降至 10% 时提醒", "Notify when quota drops to 10%"],
     lowQuota: ["额度偏低", "Low quota"],
     retry: ["立即重试", "Retry now"], retrying: ["正在重试…", "Retrying…"],
     "not-ready": ["桌面客户端尚未就绪", "Desktop client is not ready"],
     "no-quota": ["本次未返回额度", "No quota returned"],
     "read-failed": ["本次额度读取失败", "Quota read failed"],
+    "refresh-delayed": ["刷新延迟，显示上次读数", "Refresh delayed. Showing the last reading."],
     previousAccount: ["上次使用的账号 · 历史读数", "Previously used account · saved reading"],
     loadingStats: ["正在读取统计…", "Loading statistics…"],
     monitor: ["Antigravity 用量", "Antigravity Usage"], close: ["关闭", "Close"],
@@ -39,9 +40,11 @@
     textTone: ["监视栏文字深浅", "Bar text contrast"],
     lighter: ["较浅", "Subtle"], default: ["默认", "Default"], darker: ["较深", "High contrast"],
     autoUpdate: ["自动更新", "Automatic updates"],
-    updateChecked: ["已检查 GitHub 更新", "Checked GitHub for updates"],
+    updateChecking: ["正在检查 GitHub 更新…", "Checking GitHub for updates…"],
+    updateChecked: ["已是最新版本", "Up to date"],
     updateReady: ["更新已下载，下次启动时生效", "Update downloaded. Applies on next launch"],
-    updateUnavailable: ["暂时无法检查更新", "Could not check for updates"],
+    updateRetryAt: ["暂时无法检查更新，将于 {time} 自动重试", "Could not check for updates. Retrying at {time}"],
+    updateLimited: ["GitHub 请求次数已达上限，将于 {time} 自动重试", "GitHub rate limit reached. Retrying at {time}"],
     period: ["统计时段", "Date range"], dayRange: ["今日", "Today"], weekRange: ["近 7 天", "Last 7 days"], monthRange: ["近 30 天", "Last 30 days"],
     tokens: ["Token 用量", "Token usage"], remaining: ["额度剩余趋势", "Remaining quota trend"],
     trendInspect: ["移动指针、点击或用方向键查看采样", "Hover, click, or use the arrow keys to inspect samples"],
@@ -177,7 +180,8 @@
     ".trend-plot { position:relative; } .trend-plot canvas { cursor:crosshair; border-radius:3px; }",
     ".trend-plot canvas:focus-visible { outline:2px solid var(--gray); outline-offset:1px; }",
     ".trend-marker { position:absolute; width:9px; height:9px; border:2px solid var(--quota-teal); border-radius:50%; background:var(--bg); transform:translate(-50%,-50%); pointer-events:none; }",
-    ".section.stats-card { background:var(--bg); --stats-cache:var(--usage-blue); --stats-input:var(--quota-teal); --stats-output:var(--activity-coral); }",
+    ".section.stats-card { background:var(--bg); --stats-cache:var(--usage-blue); --stats-input:var(--quota-teal); --stats-output:var(--activity-coral); --missing-fill:#e8e6ee; --missing-line:#d1cedc; }",
+    ".theme[data-dark] .stats-card { --missing-fill:#34323e; --missing-line:#504b5e; }",
     ".stats-controls { margin:2px 0 6px; border-bottom:1px solid var(--edge); padding-bottom:4px; gap:4px; }",
     ".stats-controls .range { border-radius:6px; padding-inline:6px; font-size:11.5px; }",
     ".stats-plot { min-height:180px; }",
@@ -186,7 +190,7 @@
     ".stat-hour,.heat-key i { background:color-mix(in srgb,var(--stats-cache) var(--strength,0%),var(--hover)); }",
     ".stat-hour { padding:0; min-width:0; height:12px; border:0; border-radius:2px; }",
     ".stat-hour:hover { outline:1px solid var(--gray); outline-offset:1px; }",
-    ".stat-hour[data-empty],.heat-key .missing,.stat-bar[data-empty] { background:repeating-linear-gradient(135deg,var(--edge) 0 1px,transparent 1px 3px); }",
+    ".stat-hour[data-empty],.heat-key .missing,.stat-bar[data-empty] { background:repeating-linear-gradient(135deg,var(--missing-line) 0 .9px,var(--missing-fill) .9px 4.5px); }",
     ".stat-hour[data-future] { background:transparent; border:1px dotted var(--edge); }",
     ".heat-key { display:flex; align-items:center; flex-wrap:wrap; gap:3px; margin-top:6px; color:var(--quiet); font-size:10px; }",
     ".heat-key i { width:9px; height:9px; border-radius:2px; }",
@@ -217,7 +221,9 @@
   const trigger = element("button", "trigger");
   trigger.type = "button";
   trigger.setAttribute("aria-controls", "usage-panel");
+  trigger.setAttribute("aria-expanded", "false");
   const ring = element("span", "ring");
+  ring.hidden = true;
   ring.setAttribute("aria-hidden", "true");
   const summary = element("span", "items");
   trigger.append(ring, summary);
@@ -268,6 +274,9 @@
   let lastBody = null;
   let retryQueued = false;
   let statsRevision = 0;
+  let quotaRevision = 0;
+  let historyKeys = null;
+  let historyHour = null;
   let alertEpoch = null;
   let alertSample = null;
   const alertBuckets = new Map();
@@ -306,6 +315,10 @@
     render(true);
   }
 
+  function wakeMonitor() {
+    window.__antigravityMonitorViewChanged?.("");
+  }
+
   function t(id, short = false) {
     const names = (short && shortLabels[id]) || labels[id];
     return names?.[settings.language === "en" ? 1 : 0] || id;
@@ -332,8 +345,17 @@
     return Math.round(value).toLocaleString(locale());
   }
 
+  const numberFormats = new Map();
+  function oneDecimal(value) {
+    const language = locale();
+    if (!numberFormats.has(language)) {
+      numberFormats.set(language, new Intl.NumberFormat(language, {maximumFractionDigits:1}));
+    }
+    return numberFormats.get(language).format(value);
+  }
+
   function percent(value) {
-    return finite(value) ? value.toLocaleString(locale(), {maximumFractionDigits: 1}) + "%" : "--";
+    return finite(value) ? oneDecimal(value) + "%" : "--";
   }
 
   function duration(value) {
@@ -345,12 +367,17 @@
     return (days ? days + (settings.language === "zh" ? " 天 " : "d ") : "") + time;
   }
 
+  const timeFormats = new Map();
   function time(value, withDate = true) {
     if (!finite(value) || value <= 0 || !finite(new Date(value).getTime())) return "--";
-    return new Intl.DateTimeFormat(locale(), {
-      ...(withDate ? {month: "2-digit", day: "2-digit"} : {}),
-      hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-    }).format(value);
+    const key = locale() + withDate;
+    if (!timeFormats.has(key)) {
+      timeFormats.set(key, new Intl.DateTimeFormat(locale(), {
+        ...(withDate ? {month: "2-digit", day: "2-digit"} : {}),
+        hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+      }));
+    }
+    return timeFormats.get(key).format(value);
   }
 
   function resetEta(value) {
@@ -393,7 +420,7 @@
     return [
       metric("totalTokens", tokens(session.totalTokens), session.totalTokens),
       metric("lastTokens", tokens(session.lastTokens), session.lastTokens),
-      metric("lastOutputSpeed", finite(session.lastOutputSpeed) ? session.lastOutputSpeed.toLocaleString(locale(), {maximumFractionDigits:1}) + " tok/s" : "--"),
+      metric("lastOutputSpeed", finite(session.lastOutputSpeed) ? oneDecimal(session.lastOutputSpeed) + " tok/s" : "--"),
       metric("cacheRate", percent(session.cacheRate)),
       metric("lastCacheRate", percent(session.lastCacheRate)),
       metric("executionMs", finite(session.executionMs) ? approximation + duration(session.executionMs) : "--"),
@@ -518,14 +545,15 @@
       }
     }
     const bucket = lowNotice?.group === active?.id && active?.buckets.find(item => item.id === lowNotice?.bucket);
-    if (!bucket || bucket.remaining > .10 || Date.now() >= lowNotice.until) return null;
+    if (!finite(bucket?.remaining) || bucket.remaining > .10 || Date.now() >= lowNotice.until) return null;
     return t("lowQuota") + " · " + bucketName(bucket, true) + " " + percent(bucket.remaining * 100);
   }
 
   function renderSummary() {
     const metrics = new Map(catalog().map(entry => [entry.id, entry]));
     const items = settings.selected.map(id => metrics.get(id)).filter(Boolean).slice(0, settings.minimal ? 14 : 8);
-    const failed = snapshot.quota?.stale === true && items.some(item => /Remaining$|^(bucket:|reset)/.test(item.id));
+    const failed = snapshot.quota?.stale === true && settings.selected.some(id =>
+      /Remaining$|^(bucket:|reset|plan$|creditBalance$)/.test(id));
     const warning = failed ? t(snapshot.quota.readAt ? "stale" : "unavailable") : null;
     const notice = quotaNotice();
     const signature = JSON.stringify([settings.language, settings.minimal, warning, notice, items]);
@@ -548,10 +576,10 @@
       summary.prepend(label);
     }
     if (warning) {
-      const label = element("span", "warning", "!");
+      const label = element("span", "warning", "!\u00a0");
       label.setAttribute("aria-label", warning);
       label.title = warning;
-      summary.append(label);
+      summary.prepend(label); // Keep the warning before any inline ellipsis.
     }
     trigger.title = t("monitor") + (warning ? " · " + warning : "");
     trigger.setAttribute("aria-label", t("monitor") + (items.length ? " · " +
@@ -700,8 +728,11 @@
     card.append(controls);
     const update = snapshot.appUpdate;
     if (settings.autoUpdate && update) {
-      const message = update.status === "ready" ? t("updateReady") + " · v" + update.version
-        : t(update.status === "current" ? "updateChecked" : "updateUnavailable");
+      let message = t("updateChecking");
+      if (update.status === "current") message = t("updateChecked") + " · v" + snapshot.version;
+      if (update.status === "ready") message = t("updateReady") + " · v" + update.version;
+      if (update.status === "unavailable") message = t("updateRetryAt").replace("{time}", time(update.nextCheckAt, false));
+      if (update.status === "rate-limited") message = t("updateLimited").replace("{time}", time(update.nextCheckAt, false));
       card.append(element("p", "caption update-status", message));
     }
     body.append(card);
@@ -885,11 +916,12 @@
     }
   }
 
-  function chart(card, points, start, trend) {
+  function chart(card, points, start, bucket, expanded) {
     if (!points.length) {
       card.append(element("p", "muted", t("noHistory")));
       return;
     }
+    const trend = bucket != null;
     const canvas = element("canvas", "chart");
     canvas.setAttribute("role", "img");
     canvas.setAttribute("aria-label", t(trend ? "remaining" : "tokens"));
@@ -908,7 +940,7 @@
       canvas.title = t("trendInspect");
       const last = points.length - 1;
       let index = last;
-      if (trendSelection?.bucket === chartBucket && trendSelection.range === rangeDays) {
+      if (trendSelection?.bucket === bucket && trendSelection.range === rangeDays) {
         const found = nearestSample(points, trendSelection.time);
         if (points[found][0] === trendSelection.time) index = found;
       }
@@ -926,7 +958,7 @@
       }
       function select(indexToShow) {
         index = indexToShow;
-        trendSelection = {bucket:chartBucket, range:rangeDays, time:points[index][0]};
+        trendSelection = {bucket, range:rangeDays, time:points[index][0]};
         updatePoint();
       }
       function inspect(event) {
@@ -962,12 +994,19 @@
     names.append(element("th", "", t("time")), element("th", "", t("value")));
     head.append(names);
     const rows = element("tbody");
-    const visible = trend ? points.slice(-120) : points;
-    for (const [at, value] of visible.slice().reverse()) {
-      const row = element("tr");
-      row.append(element("td", "", time(at)), element("td", "", trend ? percent(100 * value) : value.toLocaleString(locale())));
-      rows.append(row);
+    function fillRows() {
+      if (!detail.open || rows.childElementCount) return;
+      const first = trend ? Math.max(0, points.length - 120) : 0;
+      for (let i = points.length - 1; i >= first; i--) {
+        const [at, value] = points[i];
+        const row = element("tr");
+        row.append(element("td", "", time(at)), element("td", "", trend ? percent(100 * value) : value.toLocaleString(locale())));
+        rows.append(row);
+      }
     }
+    detail.open = expanded;
+    if (expanded) fillRows();
+    else detail.addEventListener("toggle", fillRows);
     table.append(head, rows);
     wrap.append(table);
     detail.append(element("summary", "", t("data")), wrap);
@@ -1193,8 +1232,7 @@
     return card;
   }
 
-  function renderHistory() {
-    const layout = element("div", "stack");
+  function renderPeriod() {
     const period = element("div", "history-controls");
     period.setAttribute("role", "group");
     period.setAttribute("aria-label", t("period"));
@@ -1205,10 +1243,17 @@
       button.setAttribute("aria-pressed", String(days === rangeDays));
       period.append(button);
     }
-    const start = rangeStart();
+    return period;
+  }
+
+  function renderTokenHistory(start, expanded) {
     const tokenCard = section(t("tokens"));
     tokenCard.classList.add("usage");
-    chart(tokenCard, historyTokens(snapshot.history || [], start), start, false);
+    chart(tokenCard, historyTokens(snapshot.history || [], start), start, null, expanded);
+    return tokenCard;
+  }
+
+  function renderQuotaHistory(start, expanded) {
     const quotaCard = section(t("remaining"));
     quotaCard.classList.add("quota");
 
@@ -1221,30 +1266,59 @@
         if (!buckets.has(id)) buckets.set(id, id);
       }
     }
-    if (!buckets.has(chartBucket)) {
-      chartBucket = activeGroup()?.buckets.find(bucket => bucket.windowHours === 168)?.id || buckets.keys().next().value;
-    }
+    // Only a user selection pins the chart. Otherwise follow the active model.
+    const active = activeGroup()?.buckets;
+    const selected = buckets.has(chartBucket) ? chartBucket :
+      active?.find(bucket => bucket.windowHours === 168)?.id || active?.[0]?.id || buckets.keys().next().value;
     if (buckets.size) {
       const controls = element("div", "history-controls");
-      const select = configSelect("chartBucket", buckets, chartBucket);
+      const select = configSelect("chartBucket", buckets, selected);
       select.setAttribute("aria-label", t("quotaWindow"));
       controls.append(select);
       quotaCard.append(controls);
     }
     const now = Date.now();
-    const samples = quotaTrendPoints(snapshot.quotaHistory || [], chartBucket, now);
+    const samples = quotaTrendPoints(snapshot.quotaHistory || [], selected, now);
     if (samples.length) {
       const rate = snapshot.quota?.stale ? null : hourlyQuotaRate(samples, now);
       const value = rate === null ? t("trendRateUnknown") : rate.toLocaleString(locale(), {maximumFractionDigits:2}) + t("trendRateUnit");
       quotaCard.append(element("div", "caption", t("trendRate") + " · " + value));
     }
-    chart(quotaCard, samples.filter(point => point[0] >= start), start, true);
-    layout.append(renderUsageStats(), period, tokenCard, quotaCard);
-    body.append(layout);
-    for (const canvas of layout.querySelectorAll("canvas")) {
-      const {width, height} = canvas.getBoundingClientRect();
-      paintChart(canvas, width, height);
-    }
+    chart(quotaCard, samples.filter(point => point[0] >= start), start, selected, expanded);
+    return quotaCard;
+  }
+
+  function historySignatures() {
+    historyHour = new Date().setMinutes(0, 0, 0);
+    const base = [settings.language, theme.hasAttribute("data-dark")];
+    return [
+      [historyHour, statsRevision, usageChart],
+      [rangeDays],
+      [historyHour, statsRevision, rangeDays],
+      [historyHour, quotaRevision, rangeDays, chartBucket, activeGroup()?.id, snapshot.quota?.stale,
+        groups().map(group => [group.id, group.name, group.buckets.map(b => [b.id, b.name, b.windowHours])])],
+    ].map(key => JSON.stringify([base, key]));
+  }
+
+  function renderHistory(details, keys) {
+    // Updating the local log must not rebuild the quota canvas or close its selector.
+    const layout = body.firstElementChild || body.appendChild(element("div", "stack"));
+    const start = rangeStart();
+    const cards = [
+      renderUsageStats, renderPeriod,
+      () => renderTokenHistory(start, details.has("token")),
+      () => renderQuotaHistory(start, details.has("quota")),
+    ];
+    cards.forEach((build, index) => {
+      if (historyKeys?.[index] === keys[index]) return;
+      const previous = layout.children[index];
+      if (!previous) layout.append(build());
+      else {
+        for (const canvas of previous.querySelectorAll("canvas")) chartResize.unobserve(canvas);
+        previous.replaceWith(build());
+      }
+    });
+    historyKeys = keys;
   }
 
   function syncTheme() {
@@ -1264,19 +1338,20 @@
 
   function tick() {
     if (!host.isConnected) return;
-    ring.hidden = !settings.countdown;
-    const interval = settings.refreshSeconds * 1000;
-    const until = snapshot.quota?.nextAt || (snapshot.quota?.readAt ? snapshot.quota.readAt + interval : null);
-    if (finite(until)) {
-      const remaining = Math.max(0, until - Date.now());
-      const angle = Math.max(0, Math.min(360, 360 * (1 - remaining / interval)));
-      ring.style.setProperty("--angle", angle + "deg");
-      ring.title = t("refreshedIn") + " " + Math.ceil(remaining / 1000) + " " + t("seconds");
-    } else {
-      ring.style.setProperty("--angle", "0deg");
-      ring.title = t("syncing");
+    if (lowNotice && Date.now() >= lowNotice.until) {
+      lowNotice = null;
+      renderSummary();
     }
-    for (const value of shadow.querySelectorAll("[data-reset-at]")) {
+    if (settings.countdown) {
+      const interval = settings.refreshSeconds * 1000;
+      const until = snapshot.quota?.nextAt || (snapshot.quota?.readAt ? snapshot.quota.readAt + interval : null);
+      const remaining = finite(until) ? Math.max(0, until - Date.now()) : null;
+      const angle = remaining === null ? 0 : Math.max(0, Math.min(360, 360 * (1 - remaining / interval)));
+      ring.style.setProperty("--angle", angle + "deg");
+      ring.title = remaining === null ? t("syncing") : t("refreshedIn") + " " + Math.ceil(remaining / 1000) + " " + t("seconds");
+    }
+    const visible = opened && activeTab === "overview" ? shadow : summary;
+    for (const value of visible.querySelectorAll("[data-reset-at]")) {
       const caption = resetEta(Number(value.dataset.resetAt));
       if (value.textContent !== caption) value.textContent = caption;
     }
@@ -1305,40 +1380,48 @@
   function render(force = false) {
     if (!host.isConnected) return;
     syncTheme();
-    trigger.dataset.textTone = settings.textTone;
+    if (trigger.dataset.textTone !== settings.textTone) trigger.dataset.textTone = settings.textTone;
+    if (ring.hidden !== !settings.countdown) ring.hidden = !settings.countdown;
     renderSummary();
-    trigger.setAttribute("aria-expanded", String(opened));
     if (!opened) {
       tick();
       return;
     }
-    title.textContent = t("monitor");
-    credit.textContent = "JiaYang-BUAA" + (snapshot.version ? " · v" + snapshot.version : "");
-    close.setAttribute("aria-label", t("close"));
-    for (const tab of tabButtons) {
-      tab.textContent = t(tab.dataset.tab);
-      tab.setAttribute("aria-pressed", String(tab.dataset.tab === activeTab));
-    }
-
-    const keyData = activeTab === "overview" ? [snapshot.quota, snapshot.session, snapshot.model, snapshot.activePool, snapshot.totals, snapshot.activity]
-      : activeTab === "history" ? [usageChart, Math.floor(Date.now() / 3600000), statsRevision, snapshot.quota?.stale, groups().map(group => [group.id, group.buckets.map(bucket => bucket.id)])]
+    const keyData = activeTab === "overview" ? [snapshot.quota, retryQueued, snapshot.session, snapshot.model, snapshot.activePool, snapshot.totals, snapshot.activity]
+      : activeTab === "history" ? historySignatures()
       : snapshot.appUpdate;
-    const signature = JSON.stringify([activeTab, settings, rangeDays, chartBucket, theme.hasAttribute("data-dark"), keyData]);
+    const signature = JSON.stringify([activeTab, settings, rangeDays, chartBucket, snapshot.version, theme.hasAttribute("data-dark"), keyData]);
     if (force || signature !== lastBody) {
+      title.textContent = t("monitor");
+      credit.textContent = "JiaYang-BUAA" + (snapshot.version ? " · v" + snapshot.version : "");
+      close.setAttribute("aria-label", t("close"));
+      for (const tab of tabButtons) {
+        tab.textContent = t(tab.dataset.tab);
+        tab.setAttribute("aria-pressed", String(tab.dataset.tab === activeTab));
+      }
       const focus = shadow.activeElement;
       const focusField = ["metric", "setting", "range", "activity-link", "usage-chart", "stat-point"].find(name =>
         focus?.hasAttribute("data-" + name));
       const focusValue = focusField ? focus.getAttribute("data-" + focusField) : null;
-      const details = new Set([...body.querySelectorAll("details[open]")].map(item => item.dataset.detail));
+      const details = new Map([...body.querySelectorAll("details[open]")].map(item =>
+        [item.dataset.detail, item.querySelector(".data-scroll")?.scrollTop ?? 0]));
       const scrolled = body.scrollTop;
-      chartResize.disconnect();
-      body.replaceChildren();
+      if (activeTab !== "history" || !snapshot.stats || !historyKeys) {
+        historyKeys = null;
+        chartResize.disconnect();
+        body.replaceChildren();
+      }
       if (activeTab === "overview") renderOverview();
       else if (activeTab === "history" && !snapshot.stats) body.append(element("p", "muted", t("loadingStats")));
-      else if (activeTab === "history") renderHistory();
+      else if (activeTab === "history") renderHistory(details, keyData);
       else renderSettings();
       setFooterNote(activeTab === "overview" ? t("selected") : activeTab === "settings" ? t("readOnly") : "");
-      for (const item of body.querySelectorAll("details")) item.open = details.has(item.dataset.detail);
+      for (const item of body.querySelectorAll("details")) {
+        if (!details.has(item.dataset.detail)) continue;
+        item.open = true;
+        const table = item.querySelector(".data-scroll");
+        if (table) table.scrollTop = details.get(item.dataset.detail);
+      }
       if (focusField) {
         [...body.querySelectorAll("[data-" + focusField + "]")]
           .find(item => item.getAttribute("data-" + focusField) === focusValue)?.focus({preventScroll:true});
@@ -1353,14 +1436,15 @@
   function setOpen(value, restoreFocus = false) {
     if (value === opened) return;
     opened = value;
+    trigger.setAttribute("aria-expanded", String(opened));
     if (opened) {
       panel.hidden = false;
       if (popover) panel.showPopover();
       render(true);
+      if (activeTab === "history") wakeMonitor();
     } else {
       if (popover && panel.matches(":popover-open")) panel.hidePopover();
       panel.hidden = true;
-      trigger.setAttribute("aria-expanded", "false");
       if (restoreFocus) trigger.focus({preventScroll:true});
     }
   }
@@ -1373,11 +1457,13 @@
     activeTab = id;
     body.scrollTop = 0;
     render(true);
+    if (activeTab === "history") wakeMonitor();
   });
   body.addEventListener("click", event => {
     if (event.target.closest("[data-retry]")) {
       retryQueued = true;
       render(true);
+      wakeMonitor();
       return;
     }
     const chartId = event.target.closest("[data-usage-chart]")?.dataset.usageChart;
@@ -1413,6 +1499,7 @@
       settings[id] = input.type === "checkbox" ? input.checked : id === "refreshSeconds" ? Number(input.value) : input.value;
     }
     saveSettings();
+    wakeMonitor();
   });
 
   const listeners = new AbortController();
@@ -1444,7 +1531,20 @@
       render(true);
     }
   }, {signal});
-  const timer = setInterval(tick, 1000);
+  // A disconnected worker cannot deliver its own stale flag.
+  function expireQuota() {
+    const quota = snapshot.quota;
+    if (!quota?.readAt || quota.stale || !finite(quota.nextAt) || quota.nextAt <= 0 ||
+        Date.now() - quota.nextAt < 45_000) return false;
+    snapshot.quota = {...quota, stale:true, error:"refresh-delayed"};
+    return true;
+  }
+
+  const timer = setInterval(() => {
+    const hourChanged = opened && activeTab === "history" && new Date().setMinutes(0, 0, 0) !== historyHour;
+    if (expireQuota() || hourChanged) render();
+    else tick();
+  }, 1000);
 
   window[key] = {
     prepareContext(model) {
@@ -1476,12 +1576,14 @@
       let {quotaHistory = [], stats, history} = snapshot;
       if (snapshot.quota?.accountEpoch !== value.quota?.accountEpoch) {
         quotaHistory = [];
-        statsRevision++;
+        chartBucket = null;
+        trendSelection = null;
+        quotaRevision++;
       }
       if (value.quotaPatch) {
         const {replace, from, points} = value.quotaPatch;
         quotaHistory = replace ? points : quotaHistory.filter(point => point.time >= from).concat(points);
-        statsRevision++;
+        quotaRevision++;
       }
       if (value.stats) {
         stats = value.stats;
@@ -1490,6 +1592,7 @@
       }
       if (value.retryAcknowledged) retryQueued = false;
       snapshot = {...value, stats, history, quotaHistory};
+      expireQuota();
       render();
     },
     applySettings(value) {

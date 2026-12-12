@@ -49,29 +49,27 @@ function normalizeStep(row) {
 }
 
 function summarizeUsage(steps) {
-  let input = 0;
-  let cache = 0;
-  let output = 0;
-  let seen = false;
+  let input = null;
+  let cache = null;
+  let output = null;
   let complete = true;
   for (const step of steps) {
     if (step.input === null && step.cache === null && step.output === null) {
       if (step.type === "PLANNER_RESPONSE" && step.done) complete = false;
       continue;
     }
-    seen = true;
-    input += step.input ?? 0;
-    cache += step.cache ?? 0;
-    output += step.output ?? 0;
+    if (step.input !== null) input = (input ?? 0) + step.input;
+    if (step.cache !== null) cache = (cache ?? 0) + step.cache;
+    if (step.output !== null) output = (output ?? 0) + step.output;
     if (step.input === null || step.cache === null || step.output === null) complete = false;
   }
-  const grossInput = input + cache;
+  const grossInput = input === null && cache === null ? null : (input ?? 0) + (cache ?? 0);
   return {
-    tokens: seen ? grossInput + output : null,
-    input: seen ? grossInput : null,
-    cache: seen ? cache : null,
-    output: seen ? output : null,
-    cacheRate: seen && complete && grossInput > 0 ? (cache / grossInput) * 100 : null,
+    tokens: grossInput === null && output === null ? null : (grossInput ?? 0) + (output ?? 0),
+    input: grossInput,
+    cache,
+    output,
+    cacheRate: complete && grossInput > 0 ? (cache / grossInput) * 100 : null,
     complete,
   };
 }
@@ -92,27 +90,19 @@ function finishTurn(turn) {
   };
 }
 
-function summarizeSession(steps, summary, truncated) {
-  if (steps.length === 0) return null;
+function summarizeSession(steps, activeInput, partial) {
   const turns = [];
   let turn = [];
   for (const step of steps) {
-    if (step.type === "USER_INPUT" && step.done) {
+    if (step.type === "USER_INPUT") {
       if (turn.length) turns.push(turn);
-      turn = [];
-    }
-    if (turn.length > 0 || (step.type === "USER_INPUT" && step.done)) turn.push(step);
+      // Even a queued input separates the preceding answer from the next turn.
+      turn = step.done ? [step] : [];
+    } else if (turn.length) turn.push(step);
   }
-  if (turn.length > 0) turns.push(turn);
+  if (turn.length && (activeInput === null || activeInput > turn[0].index)) turns.push(turn);
 
-  const active = Boolean(summary && (summary.status !== IDLE || summary.not_fully_idle));
-  const currentInput = turns.at(-1)?.[0];
-  const activeTurnIsInMirror = active && currentInput
-    && summary.last_user_input_step_index <= currentInput.index;
-  const completeTurns = turns
-    .slice(0, activeTurnIsInMirror ? -1 : undefined)
-    .map(finishTurn)
-    .filter(Boolean);
+  const completeTurns = turns.map(finishTurn).filter(Boolean);
   const withDuration = completeTurns.filter(item => item.duration !== null);
   const last = completeTurns.findLast(item => item.answered);
   const usage = summarizeUsage(steps);
@@ -130,22 +120,38 @@ function summarizeSession(steps, summary, truncated) {
     inputTokens: usage.input,
     outputTokens: usage.output,
     cacheReadTokens: usage.cache,
-    partial: truncated || !usage.complete || steps[0].index !== 0
-      || Boolean(summary && summary.step_count > steps.at(-1).index + 1),
+    // Sorted, unique indices cover the whole log only when they run from zero without gaps.
+    partial: partial || !usage.complete || steps.length !== steps.at(-1).index + 1,
   };
 }
 
+function sessionView(record, summary) {
+  if (!record?.steps.length) return null;
+  const activeInput = summary && (summary.status !== IDLE || summary.not_fully_idle)
+    ? summary.last_user_input_step_index ?? -1 : null;
+  const partial = record.truncated || summary?.step_count > record.steps.at(-1).index + 1;
+  // A status change can finish a turn even if no more transcript bytes arrive.
+  if (!record.view || record.view.activeInput !== activeInput || record.view.partial !== partial) {
+    record.view = { activeInput, partial, session: summarizeSession(record.steps, activeInput, partial) };
+  }
+  return { ...record.view.session };
+}
+
 async function findTranscript(dir) {
+  let empty = null;
   for (const name of [FULL_LOG, COMPACT_LOG]) {
     const file = join(dir, ".system_generated", "logs", name);
     try {
       const info = await stat(file);
-      if (info.isFile()) return { file, signature: signature(info) };
+      if (!info.isFile()) continue;
+      const source = { file, signature: signature(info) };
+      if (info.size) return source;
+      empty ??= source;
     } catch (error) {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
     }
   }
-  return null;
+  return empty;
 }
 
 function signature(info) {
@@ -169,7 +175,8 @@ async function readTranscript(source) {
   }
   if (signature(await stat(source.file)) !== source.signature) return null;
   const steps = [...byIndex.values()].sort((a, b) => a.index - b.index);
-  return { ...source, steps, truncated };
+  const lastPlanner = steps.findLast(step => step.type === "PLANNER_RESPONSE" && step.done);
+  return { ...source, steps, truncated, lastPlanner };
 }
 
 async function readSummaries(path) {
@@ -209,40 +216,76 @@ function stableStepKey(step) {
   return [step.index, step.type, step.at, step.model, step.input, step.cache, step.output].join("|");
 }
 
-function accumulate(dayTotals, hourTotals, byId, summaries) {
+function sameParents(previous, current) {
+  if (previous === current) return true;
+  if (previous.size !== current.size) return false;
+  // A parent can link to a grandparent even if it has no transcript of its own.
+  for (const [id, row] of current) {
+    if (previous.get(id)?.parent_conversation_id !== row.parent_conversation_id) return false;
+  }
+  return true;
+}
+
+function addHour(hourTotals, hour, total, counts) {
+  const bucket = hourTotals.get(hour) ?? { total: null, input: 0, cache: 0, output: 0 };
+  if (total !== null) bucket.total = (bucket.total ?? 0) + total;
+  // A missing field makes that component unknown for the hour, without discarding known counts.
+  for (const field of ["input", "cache", "output"]) {
+    bucket[field] = counts[field] === null || bucket[field] === null ? null : bucket[field] + counts[field];
+  }
+  hourTotals.set(hour, bucket);
+}
+
+function sumSteps(steps, ancestors) {
+  const ancestorSteps = new Set();
+  for (const inherited of ancestors) {
+    for (const step of inherited) {
+      const key = stableStepKey(step);
+      if (key !== null) ancestorSteps.add(key);
+    }
+  }
+  const dayTotals = new Map();
+  const hourTotals = new Map();
   let total = null;
-  for (const [id, { steps }] of byId) {
-    const ancestorSteps = new Set();
-    const ancestors = new Set([id]);
+  for (const step of steps) {
+    const { input, cache, output, at } = step;
+    const hasCounts = input !== null || cache !== null || output !== null;
+    if (!hasCounts && !(step.type === "PLANNER_RESPONSE" && step.done)) continue;
+    if (ancestorSteps.size && ancestorSteps.has(stableStepKey(step))) continue;
+    const count = (input ?? 0) + (cache ?? 0) + (output ?? 0);
+    if (hasCounts) total = (total ?? 0) + count;
+    if (at === null) continue;
+    const day = localMidnight(at);
+    if (hasCounts) dayTotals.set(day, (dayTotals.get(day) ?? 0) + count);
+    addHour(hourTotals, localHour(at), hasCounts ? count : null, step);
+  }
+  return { dayTotals, hourTotals, total };
+}
+
+function accumulate(dayTotals, hourTotals, byId, summaries, timeZone) {
+  let total = null;
+  for (const [id, record] of byId) {
+    const visited = new Set([id]);
+    const ancestors = [];
     let parent = summaries.get(id)?.parent_conversation_id;
-    while (parent && !ancestors.has(parent)) {
-      ancestors.add(parent);
-      const inherited = byId.get(parent)?.steps ?? [];
-      for (const step of inherited) {
-        const key = stableStepKey(step);
-        if (key !== null) ancestorSteps.add(key);
-      }
+    while (parent && !visited.has(parent)) {
+      visited.add(parent);
+      const inherited = byId.get(parent)?.steps;
+      if (inherited) ancestors.push(inherited);
       parent = summaries.get(parent)?.parent_conversation_id;
     }
-    for (const step of steps) {
-      const { input, cache, output, at } = step;
-      const hasCounts = input !== null || cache !== null || output !== null;
-      if (!hasCounts && !(step.type === "PLANNER_RESPONSE" && step.done)) continue;
-      if (ancestorSteps.has(stableStepKey(step))) continue;
-      const count = (input ?? 0) + (cache ?? 0) + (output ?? 0);
-      if (hasCounts) total = (total ?? 0) + count;
-      if (at === null) continue;
-      const day = localMidnight(at);
-      const hour = localHour(at);
-      if (hasCounts) dayTotals.set(day, (dayTotals.get(day) ?? 0) + count);
-      const bucket = hourTotals.get(hour) ?? { total: null, input: 0, cache: 0, output: 0 };
-      if (hasCounts) bucket.total = (bucket.total ?? 0) + count;
-      // A missing field makes that component unknown for the hour, without discarding known counts.
-      for (const field of ["input", "cache", "output"]) {
-        bucket[field] = step[field] === null || bucket[field] === null ? null : bucket[field] + step[field];
-      }
-      hourTotals.set(hour, bucket);
+    // A changed log invalidates its own totals and the branches inheriting its steps.
+    const cached = record.totals;
+    if (!cached || cached.timeZone !== timeZone || cached.ancestors.length !== ancestors.length
+      || ancestors.some((steps, i) => steps !== cached.ancestors[i])) {
+      record.totals = { timeZone, ancestors, ...sumSteps(record.steps, ancestors) };
     }
+    const sums = record.totals;
+    if (sums.total !== null) total = (total ?? 0) + sums.total;
+    for (const [day, value] of sums.dayTotals) {
+      dayTotals.set(day, (dayTotals.get(day) ?? 0) + value);
+    }
+    for (const [hour, value] of sums.hourTotals) addHour(hourTotals, hour, value.total, value);
   }
   return total;
 }
@@ -254,6 +297,7 @@ export class SessionStore {
   #dayTotals = new Map();
   #hourTotals = new Map();
   #all = null;
+  #timeZone;
   #refreshing;
 
   constructor(root = DEFAULT_ROOT) {
@@ -275,9 +319,8 @@ export class SessionStore {
     ]);
     const found = foundDirectories.status === "fulfilled";
     if (!found && foundDirectories.reason.code !== "ENOENT") return;
-    if (summaries.status === "fulfilled" && summaries.value !== null) {
-      this.#summaries = summaries.value;
-    }
+    const nextSummaries = summaries.status === "fulfilled" && summaries.value !== null
+      ? summaries.value : this.#summaries;
     const directories = found ? foundDirectories.value.filter(entry => entry.isDirectory()) : [];
     const current = new Map();
     // Limit concurrent reads so a first run against a large profile does not exhaust open handles.
@@ -289,20 +332,39 @@ export class SessionStore {
         try {
           const source = await findTranscript(join(this.#root, id));
           if (!source) return;
-          const unchanged = previous?.file === source.file && previous.signature === source.signature;
-          const record = unchanged ? previous : await readTranscript(source) ?? previous;
+          const unchanged = previous?.file === source.file && previous.signature === source.signature && !previous.retryRead;
+          let record = unchanged ? previous : await readTranscript(source) ?? previous;
+          // A writer may briefly expose an empty file or a torn line during a rewrite.
+          // Keep the last snapshot for one scan only, then honor a persistent truncation.
+          if (record && previous && !previous.retryRead && record.steps.length < previous.steps.length
+            && (record.truncated || !record.steps.length || nextSummaries.get(id)?.step_count > record.steps.length)) {
+            record = { ...previous, truncated: true, retryRead: true };
+          }
           if (record) current.set(id, record);
         } catch {
           if (previous) current.set(id, previous);
         }
       }));
     }
-    this.#byId = current;
+    // Unchanged transcripts reuse their record objects. Status and title changes
+    // affect the current view, but don't require rebuilding all hourly buckets.
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const reuseTotals = timeZone === this.#timeZone && current.size === this.#byId.size
+      && sameParents(this.#summaries, nextSummaries)
+      && [...current].every(([id, record]) => this.#byId.get(id) === record);
+    if (reuseTotals) {
+      this.#summaries = nextSummaries;
+      return false;
+    }
     const dayTotals = new Map();
     const hourTotals = new Map();
-    this.#all = accumulate(dayTotals, hourTotals, current, this.#summaries);
+    this.#all = accumulate(dayTotals, hourTotals, current, nextSummaries, timeZone);
+    this.#timeZone = timeZone;
+    this.#summaries = nextSummaries;
+    this.#byId = current;
     this.#dayTotals = dayTotals;
     this.#hourTotals = hourTotals;
+    return true;
   }
 
   resolveTitle(title) {
@@ -318,12 +380,13 @@ export class SessionStore {
     const today = localMidnight(now);
     const startOfWeek = localMidnight(now, 6);
     const days = [...this.#dayTotals].filter(([day]) => day >= startOfWeek && day <= today);
-    const session = record ? summarizeSession(record.steps, summary, record.truncated) : null;
+    const session = sessionView(record, summary);
     if (session) {
-      const step = record.steps.findLast(step => step.type === "PLANNER_RESPONSE" && step.done);
+      const step = record.lastPlanner;
       // Each record is replaced when its transcript changes. Retry missing or delayed
       // SQLite metadata while the conversation is visible without polling the whole DB.
-      if (step?.output > 0 && step.at !== null && record.speed == null && now >= (record.retrySpeedAt ?? 0)) {
+      if (step?.output > 0 && step.at !== null && record.speed == null &&
+        (!record.retrySpeedAt || now >= record.retrySpeedAt || record.retrySpeedAt > now + 5000)) {
         const directory = join(dirname(this.#root), "conversations");
         record.speed = readOutputSpeed(directory, conversationId, step);
         record.retrySpeedAt = now + 5000;

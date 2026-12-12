@@ -139,6 +139,61 @@ test("statistics keep known cache inputs and distinguish unknown counters from r
   ]);
 });
 
+test("session counters distinguish missing fields from known zero", async t => {
+  const { root, store } = await fixture(t);
+  await transcript(root, "a", [reply(0, -2, { input_tokens: undefined, cache_read_tokens: undefined })]);
+  await transcript(root, "b", [reply(0, -2, { output_tokens: undefined, cache_read_tokens: 0 })]);
+  await store.refresh();
+  const a = store.snapshot("a", epoch).session;
+  assert.equal(a.inputTokens, null);
+  assert.equal(a.cacheReadTokens, null);
+  assert.equal(a.totalTokens, 5);
+  assert.equal(a.partial, true);
+  const b = store.snapshot("b", epoch).session;
+  assert.equal(b.outputTokens, null);
+  assert.equal(b.cacheReadTokens, 0);
+  assert.equal(b.totalTokens, 10);
+});
+
+test("keeps a completed answer during a partial rewrite and accepts a stable truncation", async t => {
+  const { root, store } = await fixture(t);
+  const logs = [row("USER_INPUT", 0, -10), reply(1, -8)];
+  await transcript(root, "a", logs);
+  await store.refresh();
+  const first = store.snapshot("a", epoch);
+  assert.equal(first.session.lastTokens, 105);
+  first.session.lastTokens = 0;
+  assert.equal(store.snapshot("a", epoch).session.lastTokens, 105);
+  await transcript(root, "a", [logs[0], '{"step_index":1,']);
+  await store.refresh();
+  const writing = store.snapshot("a", epoch);
+  assert.equal(writing.session.lastTokens, 105);
+  assert.equal(writing.session.partial, true);
+  assert.equal(writing.totals.all, 105);
+  await transcript(root, "a", [...logs, row("USER_INPUT", 2, -5), reply(3, -1, { output_tokens: 10 })]);
+  await store.refresh();
+  const restored = store.snapshot("a", epoch);
+  assert.equal(restored.session.partial, false);
+  assert.equal(restored.session.lastTokens, 110);
+  assert.equal(restored.totals.all, 215);
+  await writeFile(join(root, "a", ".system_generated", "logs", "transcript_full.jsonl"), "");
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).totals.all, 215);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).totals.all, null);
+});
+
+test("an empty full log falls back to the compact log until the full log is populated", async t => {
+  const { root, store } = await fixture(t);
+  await transcript(root, "a", [reply(0, -5)], "transcript.jsonl");
+  await writeFile(join(root, "a", ".system_generated", "logs", "transcript_full.jsonl"), "");
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).totals.all, 105);
+  await transcript(root, "a", [reply(0, -5), reply(1, -3)]);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).totals.all, 210);
+});
+
 test("preserves the latest answer when the summary sees a queued turn before the mirror", async t => {
   const { root, db, store } = await fixture(t);
   const logs = [
@@ -152,6 +207,11 @@ test("preserves the latest answer when the summary sees a queued turn before the
   assert.equal(lagged.lastTokens, 105);
   assert.equal(lagged.partial, true);
 
+  await transcript(root, "a", [...logs, row("USER_INPUT", 2, -5, { status: "RUNNING" })]);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).session.lastTokens, 105);
+  assert.equal(store.snapshot("a", epoch).session.executionMs, 2 * minute);
+
   logs.push(row("USER_INPUT", 2, -5), row("ERROR_MESSAGE", 3, -1));
   summary(db, "a", "Unique title", 4, { lastInput: 2 });
   await transcript(root, "a", logs);
@@ -159,6 +219,79 @@ test("preserves the latest answer when the summary sees a queued turn before the
   const ended = store.snapshot("a", epoch).session;
   assert.equal(ended.lastTokens, 105);
   assert.equal(ended.executionMs, 6 * minute);
+});
+
+test("a gap inside an otherwise complete transcript is marked partial until filled", async t => {
+  const { root, db, store } = await fixture(t);
+  summary(db, "a", "Example", 3);
+  const rows = [row("USER_INPUT", 0, -5), reply(2, -3)];
+  await transcript(root, "a", rows);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).session.partial, true);
+  await transcript(root, "a", [...rows, row("GENERIC", 1, -4)]);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).session.partial, false);
+});
+
+test("unchanged logs still pick up status and ancestry changes and removals", async t => {
+  const { root, db, store } = await fixture(t);
+  const rows = [row("USER_INPUT", 0, -5), reply(1, -3)];
+  await transcript(root, "original", rows);
+  await transcript(root, "branch", rows);
+  summary(db, "original", "Original", 2);
+  summary(db, "middle", "Middle", 2);
+  summary(db, "branch", "Branch", 2, { active: true, lastInput: 0, parent: "middle" });
+  await store.refresh();
+  assert.equal(store.snapshot("branch", epoch).session.lastTokens, null);
+  assert.equal(store.snapshot("branch", epoch).totals.all, 210);
+
+  summary(db, "branch", "Renamed", 2, { parent: "middle" });
+  await store.refresh();
+  assert.equal(store.resolveTitle("Renamed"), "branch");
+  assert.equal(store.snapshot("branch", epoch).session.lastTokens, 105);
+  summary(db, "middle", "Middle", 2, { parent: "original" });
+  await store.refresh();
+  assert.equal(store.snapshot("branch", epoch).totals.all, 105);
+  assert.equal(store.snapshot("branch", epoch).stats[0].total, 105);
+
+  await rm(join(root, "branch"), { recursive: true });
+  await rm(join(root, "original"), { recursive: true });
+  await store.refresh();
+  assert.deepEqual(store.snapshot("branch", epoch).history, []);
+  assert.equal(store.snapshot("branch", epoch).totals.all, null);
+});
+
+test("a parent rewrite invalidates cached branch totals and keeps unknown counts distinct", async t => {
+  const { root, db, store } = await fixture(t);
+  const first = reply(0, -5);
+  const second = reply(1, -3, { output_tokens: undefined });
+  summary(db, "parent", "Parent", 1);
+  summary(db, "child", "Child", 2, { parent: "parent" });
+  await transcript(root, "child", [first, second]);
+  await transcript(root, "other", [reply(0, -2)]);
+  for (const rows of [[first], [first, second], [first, second, reply(2, -1)]]) {
+    await transcript(root, "parent", rows);
+    await store.refresh();
+    const current = store.snapshot("child", epoch);
+    const n = rows.length === 3 ? 3 : 2;
+    assert.equal(current.totals.all, 105 * n + 100);
+    assert.deepEqual(current.stats, [
+      { time: epoch - 60 * minute, total: 105 * n + 100, input: 10 * (n + 1), cache: 90 * (n + 1), output: null },
+    ]);
+  }
+});
+
+test("concurrent scans keep the last snapshot until the updated totals are ready", async t => {
+  const { root, store } = await fixture(t);
+  await transcript(root, "a", [reply(0, -5)]);
+  assert.equal(await store.refresh(), true);
+  assert.equal(await store.refresh(), false);
+  await transcript(root, "a", [reply(0, -5), reply(1, -1)]);
+  const scan = store.refresh();
+  assert.equal(store.refresh(), scan);
+  assert.equal(store.snapshot("a", epoch).totals.all, 105);
+  assert.equal(await scan, true);
+  assert.equal(store.snapshot("a", epoch).totals.all, 210);
 });
 
 test("an empty profile leaves metrics unavailable", async t => {
@@ -235,7 +368,8 @@ test("speed reads only the matching completed model step, retries a late DB row 
       now += 6000;
     }
     insert.run(2, speedMetadata(150, { seconds, elapsed: 3 }));
-    assert.equal(store.snapshot("a", now).session.lastOutputSpeed, 50);
+    // A backwards clock correction must not block retries until wall time catches up.
+    assert.equal(store.snapshot("a", now - 60 * minute).session.lastOutputSpeed, 50);
   } finally {
     db.close();
   }

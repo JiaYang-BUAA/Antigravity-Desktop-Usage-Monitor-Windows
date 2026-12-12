@@ -122,7 +122,11 @@ try {
   if ($servers.Count -ne 1) { Fail 'multiple-apps' }
   $app = $servers[0].app
   $server = $servers[0].server
-  $ports = @(Get-NetTCPConnection -LocalAddress '127.0.0.1' -OwningProcess $server.ProcessId -State Listen -ErrorAction SilentlyContinue |
+  # Verify both owners against one snapshot. Enumerating Windows listeners twice is expensive.
+  $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction Stop)
+  $ports = @($listeners | Where-Object {
+      $_.OwningProcess -eq $server.ProcessId -and $_.LocalAddress -eq '127.0.0.1'
+    } |
       Select-Object -ExpandProperty LocalPort -Unique)
   if (!$ports.Count) { Fail 'no-local-port' }
   $auth = [regex]::Match($server.CommandLine, '(?:^|\s)--csrf_token(?:=|\s+)"?([A-Za-z0-9_-]{8,256})(?:"|\s|$)').Groups[1].Value
@@ -135,7 +139,7 @@ try {
       $portLine = Get-Content -LiteralPath $portFile -TotalCount 1 -ErrorAction SilentlyContinue
       $debugPort = 0
       if ([int]::TryParse($portLine, [ref]$debugPort) -and $debugPort -ge 1 -and $debugPort -le 65535) {
-        $debugListeners = @(Get-NetTCPConnection -LocalPort $debugPort -State Listen -ErrorAction SilentlyContinue)
+        $debugListeners = @($listeners | Where-Object LocalPort -EQ $debugPort)
         if (@($debugListeners | Where-Object LocalAddress -EQ '127.0.0.1').Count -and
             !@($debugListeners | Where-Object { $_.OwningProcess -ne $app.ProcessId -or $_.LocalAddress -notin '127.0.0.1','::1' }).Count) {
           $identity.debugPort = $debugPort

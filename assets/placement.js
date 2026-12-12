@@ -13,6 +13,7 @@
   `;
   document.head.append(placeholderStyle);
   let mountedContext = null;
+  let needsSnapshot = true;
 
   function mainVisible(element) {
     return !element.closest(auxiliary) &&
@@ -63,7 +64,10 @@
       return;
     }
     const changed = !mountedContext || !sameContext(current, mountedContext);
-    if (changed) monitor.prepareContext(current.model);
+    if (changed) {
+      needsSnapshot = true;
+      monitor.prepareContext(current.model);
+    }
     if (!monitor.mount(current.slot, 'afterend', { inline: true })) return;
     mountedContext = current;
     if (changed) window.__antigravityMonitorViewChanged?.('');
@@ -92,15 +96,18 @@
 
   window.__antigravityUsagePlacement = {
     inspect() {
-      const { slot, conversationId, model } = inspect();
-      const demand = window.__antigravityUsageMonitor?.getDemand();
-      return { ready: Boolean(slot), conversationId, model, ...demand };
+      const current = inspect();
+      reconcile(current);
+      const monitor = window.__antigravityUsageMonitor;
+      return { ready: Boolean(current.slot), conversationId: current.conversationId, model: current.model,
+        needsSnapshot, settings: monitor.getSettings(), ...monitor.getDemand() };
     },
     show(expected, snapshot) {
       const current = inspect();
       reconcile(current);
       if (!current.slot || !sameContext(current, expected)) return false;
       window.__antigravityUsageMonitor.update(snapshot);
+      needsSnapshot = false;
       return true;
     },
     dispose() {

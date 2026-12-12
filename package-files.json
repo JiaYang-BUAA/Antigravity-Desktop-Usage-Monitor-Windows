@@ -12,6 +12,7 @@
   "scripts/launch-hidden.vbs",
   "scripts/update.ps1",
   "src/activity.mjs",
+  "src/app-update.mjs",
   "src/cdp.mjs",
   "src/history-sync.mjs",
   "src/monitor.mjs",

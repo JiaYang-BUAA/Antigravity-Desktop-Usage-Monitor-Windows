@@ -8,11 +8,16 @@ function Invoke-WebRequest {
     [CmdletBinding()]
     param(
         [uri]$Uri, [string]$OutFile, [string]$UserAgent, [hashtable]$Headers,
+        [string]$Method, [switch]$SkipHttpErrorCheck,
         [int]$ConnectionTimeoutSeconds, [int]$OperationTimeoutSeconds, [int]$MaximumRedirection
     )
 
     if ($Uri.AbsoluteUri -ceq $mock.ApiUrl -and !$OutFile -and $MaximumRedirection -eq 0) {
-        return @{Content = $mock.Release | ConvertTo-Json -Depth 5 -Compress}
+        if ($mock.Restriction) { return $mock.Restriction }
+        return @{StatusCode = 200; Content = $mock.Release | ConvertTo-Json -Depth 5 -Compress}
+    }
+    if ($Method -eq 'Head' -and $Uri.AbsoluteUri -ceq "https://github.com/$repo/releases/latest" -and $MaximumRedirection -eq 0) {
+        return @{StatusCode = 302; Headers = @{Location = @($mock.Location)}}
     }
     if ($OutFile -and $Uri.AbsoluteUri -ceq $mock.Release.assets[0].browser_download_url) {
         $mock.Downloads++
@@ -144,6 +149,22 @@ try {
     $result = & $updater -InstallRoot $installRoot.FullName -CurrentVersion '0.1.10' | ConvertFrom-Json
     Assert-Equal $result.status 'current' 'Equal version'
     Assert-Equal $mock.Downloads 0 'No download when current'
+    $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 600
+    $mock.Restriction = @{StatusCode = 403; Headers = @{'X-RateLimit-Remaining' = @('0'); 'X-RateLimit-Reset' = @("$reset")}}
+    $mock.Location = "https://github.com/$repo/releases/tag/v0.1.10"
+    $result = & $updater -InstallRoot $installRoot.FullName -CurrentVersion '0.1.10' | ConvertFrom-Json
+    Assert-Equal $result.status 'current' 'Official redirect confirms the current version'
+    $result = & $updater -InstallRoot $installRoot.FullName -CurrentVersion '0.1.9' | ConvertFrom-Json
+    Assert-Equal $result.status 'rate-limited' 'A newer tag alone cannot authorize a download'
+    Assert-Equal $result.nextCheckAt (($reset + 2) * 1000L) 'Retry after GitHub reset'
+    $mock.Restriction = @{StatusCode = 429; Headers = @{'Retry-After' = @('300')}}
+    $mock.Location = 'https://example.invalid/releases/tag/v0.1.10'
+    $earliest = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 300
+    $result = & $updater -InstallRoot $installRoot.FullName -CurrentVersion '0.1.10' | ConvertFrom-Json
+    Assert-Equal $result.status 'rate-limited' 'Untrusted redirect ignored'
+    Assert-Equal ($result.nextCheckAt -ge $earliest * 1000L) $true 'Retry-After honored'
+    Assert-Equal $mock.Downloads 0 'No unverified downloads'
+    $mock.Restriction = $null
     $result = & $updater -InstallRoot $installRoot.FullName -CurrentVersion '0.1.9' | ConvertFrom-Json
     Assert-Equal $result.status 'ready' 'Successful update status'
     Assert-Equal $result.version '0.1.10' 'New version'
