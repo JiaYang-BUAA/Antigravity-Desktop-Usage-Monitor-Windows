@@ -29,9 +29,15 @@ test('only attaches to verified local Hub targets', () => {
     url: 'https://127.0.0.1:12340/',
     webSocketDebuggerUrl: 'ws://127.0.0.1:12341/devtools/page/ABC',
   };
+  const currentHub = { ...allowed, url: 'http://127.0.0.1:12340/c/abc' };
   const targets = [
     null,
     allowed,
+    currentHub,
+    { ...allowed, url: 'http://127.0.0.1:43210/c/abc' },
+    { ...allowed, url: 'http://example.com:12340/c/abc' },
+    { ...allowed, url: 'http://user@127.0.0.1:12340/' },
+    { ...allowed, url: 'ws://127.0.0.1:12340/' },
     { ...allowed, type: 'iframe' },
     { ...allowed, url: 'https://example.com:12340/' },
     { ...allowed, url: 'https://127.0.0.1:23456/' },
@@ -39,7 +45,7 @@ test('only attaches to verified local Hub targets', () => {
     { ...allowed, webSocketDebuggerUrl: 'ws://127.0.0.1:12342/devtools/page/ABC' },
     { ...allowed, webSocketDebuggerUrl: 'ws://127.0.0.1:12341/devtools/page/ABC?redirect=1' },
   ];
-  assert.deepEqual(selectPages(targets, 12341, [12340]), [allowed]);
+  assert.deepEqual(selectPages(targets, 12341, [12340]), [allowed, currentHub]);
 });
 
 test('a page closing during connect or evaluation releases pending work immediately', async t => {

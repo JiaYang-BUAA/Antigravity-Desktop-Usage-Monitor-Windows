@@ -19,7 +19,8 @@ export function selectPages(targets, debugPort, hubPorts) {
     try {
       const page = new URL(target.url);
       const socket = new URL(target.webSocketDebuggerUrl);
-      return page.protocol === 'https:' && page.hostname === endpoint &&
+      // Recent Hub versions also serve HTTP on the verified loopback listener.
+      return (page.protocol === 'https:' || page.protocol === 'http:') && page.hostname === endpoint &&
         !page.username && !page.password && ports.has(Number(page.port)) &&
         socket.origin === `ws://${endpoint}:${debugPort}` &&
         socket.pathname === `/devtools/page/${target.id}` && !socket.search && !socket.hash &&

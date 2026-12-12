@@ -117,49 +117,74 @@ try {
     $version = & $node -p 'process.versions.node'
     if ([version]$version -lt [version]'22.13.0') { throw '需要 Node.js 22.13 或更高版本。' }
     $appPath = Resolve-Antigravity
-    $main = Get-AntigravityMainProcess
-    if ($main.Count -gt 1) { throw '检测到多个 Antigravity 主进程。请从托盘正常退出后再启动监视栏。' }
-    if ($main.Count -eq 1) {
-        if ($main[0].CommandLine -notmatch '(?:^|\s)--remote-debugging-port=0(?:\s|$)') {
-            throw '请从托盘右键正常退出正在运行的 Antigravity，再打开 Antigravity Usage Monitor 快捷方式。'
+    while ($true) {
+        $main = Get-AntigravityMainProcess
+        if ($main.Count -gt 1) { throw '检测到多个 Antigravity 主进程。请从托盘正常退出后再启动监视栏。' }
+        if ($main.Count -eq 1) {
+            if ($main[0].CommandLine -notmatch '(?:^|\s)--remote-debugging-port=0(?:\s|$)') {
+                throw '请从托盘右键正常退出正在运行的 Antigravity，再打开 Antigravity Usage Monitor 快捷方式。'
+            }
+            $appId = [int]$main[0].ProcessId
         }
-        $appId = [int]$main[0].ProcessId
-    }
-    else {
-        $app = Start-Process -FilePath $appPath -ArgumentList @(
-            '--remote-debugging-port=0','--remote-debugging-address=127.0.0.1'
-        ) -PassThru
-        $appId = $app.Id
-    }
-
-    $deadline = [datetime]::UtcNow.AddSeconds(45)
-    do {
-        $port = Get-VerifiedDebugPort $appId
-        if ($port) { break }
-        if (!(Get-Process -Id $appId -ErrorAction SilentlyContinue)) { throw 'Antigravity 启动窗口已退出。' }
-        Start-Sleep -Milliseconds 700
-    } while ([datetime]::UtcNow -lt $deadline)
-    if (!$port) { throw '未找到当前 Antigravity 主进程持有的本机调试端口。' }
-
-    try { Save-ActiveUpdateVersion }
-    catch { Write-Verbose 'Could not remember the active update version.' }
-    New-Item -ItemType Directory -Path $state -Force | Out-Null
-    $entry = Join-Path $PSScriptRoot '..\src\monitor.mjs'
-    $log = Join-Path $state 'monitor.log'
-    $previousNoProxy = $env:NO_PROXY
-    $previousUpdaterShell = $env:ANTIGRAVITY_MONITOR_PWSH
-    try {
-        $env:NO_PROXY = (@('127.0.0.1', $previousNoProxy) | Where-Object { $_ }) -join ','
-        $env:ANTIGRAVITY_MONITOR_PWSH = [Environment]::ProcessPath
-        if ($Console) {
-            & $node --no-warnings $entry "--port=$port" "--app-pid=$appId"
-        } else {
-            & $node --no-warnings $entry "--port=$port" "--app-pid=$appId" *> $log
+        else {
+            $app = Start-Process -FilePath $appPath -ArgumentList @(
+                '--remote-debugging-port=0','--remote-debugging-address=127.0.0.1'
+            ) -PassThru
+            $appId = $app.Id
         }
-        if ($LASTEXITCODE) { throw "监视器已退出。诊断记录位于 $log" }
-    } finally {
-        $env:NO_PROXY = $previousNoProxy
-        $env:ANTIGRAVITY_MONITOR_PWSH = $previousUpdaterShell
+
+        $deadline = [datetime]::UtcNow.AddSeconds(45)
+        do {
+            $port = Get-VerifiedDebugPort $appId
+            if ($port) { break }
+            if (!(Get-Process -Id $appId -ErrorAction SilentlyContinue)) { throw 'Antigravity 启动窗口已退出。' }
+            Start-Sleep -Milliseconds 700
+        } while ([datetime]::UtcNow -lt $deadline)
+        if (!$port) { throw '未找到当前 Antigravity 主进程持有的本机调试端口。' }
+
+        # Keep a handle to the actual process. The PID may be reused during an update.
+        $observed = Get-Process -Id $appId -ErrorAction SilentlyContinue
+        if ($observed) { [void]$observed.Handle }
+        $appVersion = (Get-Item -LiteralPath $appPath).VersionInfo.FileVersion
+        try { Save-ActiveUpdateVersion }
+        catch { Write-Verbose 'Could not remember the active update version.' }
+        New-Item -ItemType Directory -Path $state -Force | Out-Null
+        $entry = Join-Path $PSScriptRoot '..\src\monitor.mjs'
+        $log = Join-Path $state 'monitor.log'
+        $previousNoProxy = $env:NO_PROXY
+        $previousUpdaterShell = $env:ANTIGRAVITY_MONITOR_PWSH
+        try {
+            $env:NO_PROXY = (@('127.0.0.1', $previousNoProxy) | Where-Object { $_ }) -join ','
+            $env:ANTIGRAVITY_MONITOR_PWSH = [Environment]::ProcessPath
+            if ($Console) {
+                & $node --no-warnings $entry "--port=$port" "--app-pid=$appId"
+            } else {
+                & $node --no-warnings $entry "--port=$port" "--app-pid=$appId" *> $log
+            }
+            if ($LASTEXITCODE) { throw "监视器已退出。诊断记录位于 $log" }
+        } finally {
+            $env:NO_PROXY = $previousNoProxy
+            $env:ANTIGRAVITY_MONITOR_PWSH = $previousUpdaterShell
+        }
+
+        if (!$observed -or !$observed.HasExited -or !$appVersion) { break }
+        $since = $observed.ExitTime.AddSeconds(-2)
+        $observed.Dispose()
+        # A manual shortcut launch must still work while the installer is running.
+        $mutex.ReleaseMutex()
+        $ownsMutex = $false
+        . (Join-Path $PSScriptRoot 'recover-update.ps1')
+        $candidate = Wait-UpdateRestart $appVersion $since
+        if (!$candidate) { break }
+        try { $ownsMutex = $mutex.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
+        if (!$ownsMutex) { break }
+        $replacement = Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
+        if (!$replacement -or $replacement.Path -ne $appPath) { break }
+        if ($candidate.CommandLine -match '(?:^|\s)--remote-debugging-port=0(?:\s|$)') { continue }
+        $result = Invoke-UpdateRecovery $candidate $replacement $since $appVersion
+        Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) $result" -ErrorAction SilentlyContinue
+        if ($result -ne 'restart') { break }
     }
 }
 catch {
