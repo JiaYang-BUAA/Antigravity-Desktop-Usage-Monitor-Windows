@@ -11,6 +11,7 @@ $node = (Get-Command node.exe -ErrorAction Stop).Source
 $nodeVersion = & $node -p 'process.versions.node'
 if ([version]$nodeVersion -lt [version]'22.13.0') { throw '需要 Node.js 22.13 或更高版本。' }
 $destination = Join-Path $InstallRoot $package.version
+$fresh = !(Test-Path -LiteralPath $destination)
 
 $files = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package-files.json') -Raw | ConvertFrom-Json
 foreach ($relative in $files) {
@@ -27,6 +28,12 @@ foreach ($relative in $files) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination $target -Force
 }
 
+if ($fresh) {
+    try {
+        . (Join-Path $PSScriptRoot 'scripts\maintain-versions.ps1')
+        Write-MonitorInstallReceipt -Directory $destination
+    } catch { Write-Verbose 'Install receipt unavailable. This version will be protected.' }
+}
 $shortcutPath = $null
 if (!$SkipShortcut) {
     $shell = New-Object -ComObject WScript.Shell

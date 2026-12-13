@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -294,6 +294,114 @@ test("concurrent scans keep the last snapshot until the updated totals are ready
   assert.equal(store.snapshot("a", epoch).totals.all, 210);
 });
 
+test("long-term hour export remains immutable and stable across status-only scans", async t => {
+  const { root, db, store } = await fixture(t);
+  const logs = [reply(0, -70 * 1440), reply(1, -1, { cache_read_tokens: undefined })];
+  await transcript(root, "a", logs);
+  summary(db, "a", "Example", 2);
+  await store.refresh();
+  const revision = store.revision;
+  const all = store.allHours();
+  assert.equal(all.length, 2);
+  assert.ok(all[0].time < all[1].time);
+  assert.equal(all[0].total, 105);
+  assert.equal(all[1].cache, null);
+  assert.ok(Object.isFrozen(all) && Object.isFrozen(all[0]));
+  assert.equal(store.snapshot("a", epoch).history.length, 1);
+  summary(db, "a", "Renamed", 2, { active: true });
+  await store.refresh();
+  assert.equal(store.allHours(), all);
+  assert.equal(store.revision, revision);
+  await transcript(root, "a", [...logs, reply(2, 0)]);
+  await store.refresh();
+  assert.ok(store.revision > revision);
+  assert.equal(store.allHours().length, 3);
+  assert.equal(all.length, 2);
+});
+
+test("summary cache notices WAL writes even when the checkpointed main DB is unchanged", async t => {
+  const { root, db, store } = await fixture(t);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");
+  await transcript(root, "a", [row("USER_INPUT", 0, -1), reply(1, 0)]);
+  summary(db, "a", "Idle", 2);
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  await store.refresh();
+  await store.refresh();
+  assert.equal(store.resolveTitle("Idle"), "a");
+  const revision = store.revision;
+  summary(db, "a", "Active", 2, { active: true, lastInput: 0 });
+  await store.refresh();
+  assert.equal(store.resolveTitle("Active"), "a");
+  assert.equal(store.snapshot("a", epoch).session.speedRunning, true);
+  summary(db, "a", "Finished", 2);
+  await store.refresh();
+  assert.equal(store.resolveTitle("Finished"), "a");
+  assert.equal(store.snapshot("a", epoch).session.speedRunning, false);
+  assert.equal(store.revision, revision);
+});
+
+test("the refresh scheduler considers unknown and busy profiles active", async t => {
+  const { root, db, store } = await fixture(t);
+  assert.equal(store.hasRunning, true);
+  summary(db, "a", "Idle", 1);
+  await transcript(root, "a", [row("USER_INPUT", 0, -2)]);
+  await store.refresh();
+  assert.equal(store.hasRunning, false);
+  summary(db, "a", "Busy", 1, { active: true });
+  await store.refresh();
+  assert.equal(store.hasRunning, true);
+  db.exec("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = NULL");
+  await store.refresh();
+  assert.equal(store.hasRunning, true);
+  db.exec("DROP TABLE conversation_summaries");
+  await store.refresh();
+  assert.equal(store.hasRunning, true);
+});
+
+test("growing long transcripts parse just the new rows, including a torn UTF-8 tail", async t => {
+  const { root, store } = await fixture(t);
+  const file = join(root, "a", ".system_generated", "logs", "transcript_full.jsonl");
+  await transcript(root, "a", [row("USER_INPUT", 0, -5), reply(1, -4, { content: "字".repeat(260000) })]);
+  await store.refresh();
+  const json = t.mock.method(JSON, "parse");
+  const suffix = Buffer.from(JSON.stringify(reply(2, -2, { model: "中文" })) + "\r\n");
+  const split = suffix.indexOf("中") + 1;
+  await appendFile(file, suffix.subarray(0, split));
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).session.partial, true);
+  await appendFile(file, suffix.subarray(split));
+  await store.refresh();
+  const session = store.snapshot("a", epoch).session;
+  assert.equal(session.partial, false);
+  assert.equal(session.totalTokens, 210);
+  assert.equal(session.model, "中文");
+  assert.equal(json.mock.calls.filter(call => call.arguments[0].includes("step_index")).length, 2);
+  json.mock.restore();
+  await appendFile(file, JSON.stringify(reply(2, -1, { output_tokens: 20 })));
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).session.totalTokens, 225);
+  await appendFile(file, "\n" + JSON.stringify(reply(3, -1)) + "\n");
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).session.totalTokens, 330);
+});
+
+test("a rewritten middle invalidates old counts on both growth and same-size replacement", async t => {
+  const { root, store } = await fixture(t);
+  const padding = "x".repeat(300000);
+  const rows = [row("USER_INPUT", 0, -5, {content:padding}), reply(1, -4), row("GENERIC", 2, -3, {content:padding})];
+  await transcript(root, "a", rows);
+  await store.refresh();
+  rows[1] = reply(1, -4, { output_tokens: 7 });
+  rows.push(reply(3, -2));
+  await transcript(root, "a", rows);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).totals.all, 212);
+  rows[1] = reply(1, -4, { output_tokens: 9 });
+  await transcript(root, "a", rows);
+  await store.refresh();
+  assert.equal(store.snapshot("a", epoch).totals.all, 214);
+});
+
 test("an empty profile leaves metrics unavailable", async t => {
   const { store } = await fixture(t);
   await store.refresh();
@@ -318,13 +426,17 @@ function message(field, bytes) {
   return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
 }
 
-function speedMetadata(output, { owner = "a", elapsed = 2, seconds = epoch / 1000 } = {}) {
+function speedMetadata(output, { owner = "a", elapsed = 2, seconds = epoch / 1000, visible, thinking, response } = {}) {
   const timestamp = value => [8, ...varint(value), 16, ...varint(200000000)];
   return Buffer.from([
     ...message(1, timestamp(seconds)),
+    ...(visible == null ? [] : message(6, timestamp(seconds + visible))),
     ...message(7, timestamp(seconds + elapsed)),
     ...message(8, timestamp(seconds + 20)), // Step completion can include time after generation.
-    ...message(9, [24, ...varint(output)]),
+    ...message(9, [24, ...varint(output),
+      ...(thinking == null ? [] : [72, ...varint(thinking)]),
+      ...(response == null ? [] : [80, ...varint(response)]),
+    ]),
     ...message(20, message(4, Buffer.from(owner))),
   ]);
 }
@@ -345,6 +457,8 @@ test("speed reads only the matching completed model step, retries a late DB row 
     insert.run(1, speedMetadata(50));
     const collapsed = store.snapshot("a", epoch + 6000, false);
     assert.equal(collapsed.session.lastOutputSpeed, 25);
+    assert.equal(collapsed.session.outputSpeedEstimated, true);
+    assert.equal(collapsed.session.firstTokenLatencyMs, null);
     assert.equal(collapsed.history, undefined);
     assert.equal(collapsed.stats, undefined);
     assert.equal(store.snapshot("b", epoch + 6000).session.lastOutputSpeed, null);
@@ -372,5 +486,87 @@ test("speed reads only the matching completed model step, retries a late DB row 
     assert.equal(store.snapshot("a", now - 60 * minute).session.lastOutputSpeed, 50);
   } finally {
     db.close();
+  }
+});
+
+test("visible response excludes thinking, first visibility is estimated and running averages include tools", async t => {
+  const { root, db, store } = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const steps = new DatabaseSync(join(directory, "a.db"));
+  const seconds = epoch / 1000;
+  try {
+    steps.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const set = steps.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?)");
+    const rows = [row("USER_INPUT", 0, -2), reply(1, -1, { output_tokens: 400, tool_calls: [{}] })];
+    set.run(0, speedMetadata(0, { seconds: seconds - 120 }));
+    set.run(1, speedMetadata(400, { seconds: seconds - 60, visible: 3, elapsed: 5, thinking: 300, response: 100 }));
+    await transcript(root, "a", rows);
+    summary(db, "a", "Example", 2, { active: true, lastInput: 0 });
+    await store.refresh();
+    const running = store.snapshot("a", epoch + 200).session;
+    assert.equal(running.lastOutputSpeed, 50);
+    assert.equal(running.outputSpeedEstimated, false);
+    assert.equal(running.firstTokenLatencyMs, 63000);
+    assert.equal(running.firstTokenEstimated, true);
+    assert.equal(running.turnOutputTokens, 400);
+    assert.equal(running.turnStartedAt, epoch - 120000 + 200);
+    assert.equal(running.speedRunning, true);
+    assert.equal(running.turnOutputSpeed, 400 / 120);
+    assert.equal(store.snapshot("a", epoch + 40200).session.turnOutputSpeed, 400 / 160);
+    rows.push(row("GENERIC", 2, -0.5), reply(3, 0, { output_tokens: 200 }));
+    set.run(3, speedMetadata(200, { visible: 2, elapsed: 5, thinking: 20, response: 180 }));
+    await transcript(root, "a", rows);
+    summary(db, "a", "Example", 4, { lastInput: 0 });
+    await store.refresh();
+    const done = store.snapshot("a", epoch + 10000).session;
+    assert.equal(done.speedRunning, false);
+    assert.equal(done.lastOutputSpeed, 60);
+    assert.equal(done.turnOutputSpeed, 600 / 125);
+    assert.equal(done.firstTokenLatencyMs, 63000);
+    assert.equal(store.snapshot("a", epoch + 99999).session.turnOutputSpeed, 600 / 125);
+
+    summary(db, "a", "Example", 5, { active: true, lastInput: 4 });
+    await store.refresh();
+    const queued = store.snapshot("a", epoch + 20000).session;
+    assert.equal(queued.lastOutputSpeed, null);
+    assert.equal(queued.firstTokenLatencyMs, null);
+    assert.equal(queued.turnOutputSpeed, null);
+    summary(db, "a", "Example", 4, { active: true, lastInput: -1 });
+    await store.refresh();
+    assert.equal(store.snapshot("a", epoch + 30000).session.lastOutputSpeed, null);
+    rows.push(row("USER_INPUT", 4, 1));
+    await transcript(root, "a", rows);
+    await store.refresh();
+    const waiting = store.snapshot("a", epoch + 90000).session;
+    assert.equal(waiting.lastOutputSpeed, null);
+    assert.equal(waiting.firstTokenLatencyMs, null);
+    assert.equal(waiting.turnOutputSpeed, null);
+  } finally {
+    steps.close();
+  }
+});
+
+test("invalid split, reversed timestamps and short intervals do not generate misleading rates", async t => {
+  const { root, store } = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const steps = new DatabaseSync(join(directory, "a.db"));
+  try {
+    steps.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const set = steps.prepare("INSERT OR REPLACE INTO steps VALUES (1, ?)");
+    await transcript(root, "a", [row("USER_INPUT", 0, -1), reply(1, 0, { output_tokens: 50 })]);
+    await store.refresh();
+    set.run(speedMetadata(50, { visible: 1, thinking: 35, response: 35 }));
+    assert.equal(store.snapshot("a", epoch + 3000).session.lastOutputSpeed, null);
+    set.run(speedMetadata(50, { visible: 3, elapsed: 2, response: 50 }));
+    assert.equal(store.snapshot("a", epoch + 9000).session.lastOutputSpeed, null);
+    set.run(speedMetadata(50, { visible: 2, elapsed: 2, response: 50 }));
+    const short = store.snapshot("a", epoch + 15000).session;
+    assert.equal(short.lastOutputSpeed, null);
+    assert.equal(short.firstTokenLatencyMs, 62200);
+    assert.ok(short.turnOutputSpeed > 0);
+  } finally {
+    steps.close();
   }
 });

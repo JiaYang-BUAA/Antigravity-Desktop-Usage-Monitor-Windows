@@ -1,7 +1,8 @@
-import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { cachedMohanPost } from './activity.mjs';
+import { packQuota, recentSamples, unpackQuota } from './history-sync.mjs';
 
 const retentionMs = 31 * 24 * 60 * 60 * 1000;
 const intervalMs = 5 * 60 * 1000;
@@ -113,46 +114,126 @@ export function needsStateSave(previous, data) {
   });
 }
 
-export async function loadState(directory) {
+const archiveName = 'quota-history-v1.json';
+// Immutable histories survive polls that only change readAt. Remember their
+// references, not an additional copy of the serialized/packed observations.
+let lastArchive;
+
+async function loadQuotaArchive(directory, required) {
+  const path = join(directory, archiveName);
+  let raw;
   try {
-    const file = JSON.parse(await readFile(join(directory, 'monitor.json'), 'utf8'));
-    const accountTag = validAccount(file?.accountTag) ? file.accountTag : null;
-    const now = Date.now();
-    const quotaAccounts = {};
-    const accounts = file?.quotaAccounts ?? (accountTag ? { [accountTag]: { history: file.quotaHistory } } : {});
-    for (const [key, entry] of Object.entries(accounts)) {
-      if (!validAccount(key) || !entry) continue;
-      const saved = entry.history ?? (key === accountTag ? file.quotaHistory : null);
-      const supplied = Array.isArray(saved) ? saved : [];
-      const sorted = supplied.filter(point => withinRetention(point?.time, now) &&
-        point.buckets && typeof point.buckets === 'object').sort((a, b) => a.time - b.time);
-      // A timestamp is also the renderer's cursor. Keep the last copy of each.
-      const history = sorted.filter((point, i) => point.time !== sorted[i + 1]?.time).slice(-maxSamples);
-      const reading = cachedReading(entry.reading, now);
-      if (history.length || reading) quotaAccounts[key] = { history, reading };
+    raw = await readFile(path, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    if (required) console.warn('Quota archive missing. Retaining recent samples.');
+    return { histories:{}, damaged:required };
+  }
+  const histories = {};
+  let damaged = false;
+  try {
+    const file = JSON.parse(raw);
+    if (file?.version !== 1 || !file.accounts || typeof file.accounts !== 'object' || Array.isArray(file.accounts))
+      throw new Error('Invalid quota archive');
+    for (const [key,blocks] of Object.entries(file.accounts)) {
+      if (!validAccount(key)) { damaged = true; continue; }
+      try { histories[key] = unpackQuota(blocks); }
+      catch { damaged = true; }
     }
-    return {
-      settings: file?.settings && typeof file.settings === 'object' && !Array.isArray(file.settings) ? file.settings : null,
-      quotaAccounts, accountTag, activityPost: cachedMohanPost(file?.activityPost),
-    };
+  } catch { damaged = true; }
+  if (damaged) {
+    // Never overwrite an unreadable original unless its backup succeeded.
+    await copyFile(path, join(directory, `quota-history-corrupt-${Date.now()}.json`));
+    console.warn('Damaged quota archive backed up. Retaining readable histories and recent samples.');
+  }
+  return { histories, damaged };
+}
+
+export async function loadState(directory) {
+  let file;
+  try {
+    file = JSON.parse(await readFile(join(directory, 'monitor.json'), 'utf8'));
   } catch (error) {
     if (error instanceof SyntaxError) {
       // Preserve the original before a later successful refresh replaces it.
       await copyFile(join(directory, 'monitor.json'), join(directory, `monitor-corrupt-${Date.now()}.json`));
     } else if (error.code !== 'ENOENT') throw error;
-    return { settings: null, quotaAccounts: {}, accountTag: null, activityPost: null };
+  }
+  const accountTag = validAccount(file?.accountTag) ? file.accountTag : null;
+  const now = Date.now();
+  const quotaAccounts = {};
+  const {histories, damaged} = await loadQuotaArchive(directory, file?.quotaArchive === 1);
+  let migrate = false;
+  const accounts = file?.quotaAccounts ?? (accountTag ? { [accountTag]: { history: file.quotaHistory } } : {});
+  for (const key of new Set([...Object.keys(accounts), ...Object.keys(histories)])) {
+    if (!validAccount(key)) continue;
+    const entry = accounts[key];
+    const saved = entry?.history ?? (key === accountTag ? file.quotaHistory : null);
+    // A rollback can append observations to the legacy series. Merge on
+    // account + time, preferring its last copy for an identical cursor.
+    const archived = histories[key] ?? [];
+    const supplied = Array.isArray(saved) ? saved : [];
+    const sorted = archived.concat(supplied).filter(point => withinRetention(point?.time, now) &&
+      point.buckets && typeof point.buckets === 'object').sort((a, b) => a.time - b.time);
+    const history = sorted.filter((point, i) => point.time !== sorted[i + 1]?.time).slice(-maxSamples);
+    if (!damaged && !archived.length && history.length > recentSamples) migrate = true;
+    const reading = cachedReading(entry?.reading, now);
+    if (history.length || reading) quotaAccounts[key] = { history, reading };
+    if (archived.length === history.length && archived.every((row,i) =>
+      row === history[i] || isDeepStrictEqual(row,history[i]))) histories[key] = history;
+  }
+  lastArchive = {directory, histories, damaged};
+  return {
+    settings: file?.settings && typeof file.settings === 'object' && !Array.isArray(file.settings) ? file.settings : null,
+    quotaAccounts, accountTag, activityPost: cachedMohanPost(file?.activityPost),
+    ...(damaged ? {quotaArchiveError:true} : {}),
+    ...(migrate ? {quotaMigrationPending:true} : {}),
+  };
+}
+
+async function writeJson(directory, name, value) {
+  const temporary = join(directory, `${name}-${process.pid}.tmp`);
+  try {
+    await writeFile(temporary, JSON.stringify(value), {flush:true});
+    await rename(temporary, join(directory,name));
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
   }
 }
 
 export async function saveState(directory, data) {
   await mkdir(directory, { recursive: true });
-  const temporary = join(directory, `monitor-${process.pid}.tmp`);
-  // Keep the active history in its original disk location for earlier launchers
-  // and local tools. Inactive accounts carry their own series in quotaAccounts.
-  const quotaAccounts = { ...data.quotaAccounts };
-  const active = quotaAccounts[data.accountTag];
-  if (active) quotaAccounts[data.accountTag] = { reading: active.reading };
-  const stored = { ...data, quotaAccounts, quotaHistory: active?.history ?? [] };
-  await writeFile(temporary, JSON.stringify(stored), 'utf8');
-  await rename(temporary, join(directory, 'monitor.json'));
+  const quotaAccounts = {};
+  const histories = {};
+  let quotaHistory = [];
+  for (const [key,{reading,history}] of Object.entries(data.quotaAccounts)) {
+    if (history.length > recentSamples) histories[key] = history;
+    const recent = history.slice(-recentSamples);
+    if (key === data.accountTag) {
+      quotaHistory = recent;
+      quotaAccounts[key] = {reading};
+    } else quotaAccounts[key] = {reading,history:recent};
+  }
+  const cached = lastArchive?.directory === directory ? lastArchive : null;
+  const previous = cached?.histories ?? {};
+  const keys = Object.keys(histories);
+  // Store full histories before reducing the legacy file to a rollback tail.
+  let changed = cached?.damaged || keys.length !== Object.keys(previous).length ||
+    keys.some(key => histories[key] !== previous[key]);
+  if (!changed && keys.length) {
+    try { await stat(join(directory,archiveName)); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      changed = true;
+    }
+  }
+  if (changed) {
+    const accounts = Object.fromEntries(keys.map(key => [key,packQuota(histories[key])]));
+    await writeJson(directory,archiveName,{version:1,accounts});
+    lastArchive = {directory,histories};
+  }
+  const {settings, accountTag, activityPost} = data;
+  await writeJson(directory,'monitor.json',{settings,accountTag,activityPost,quotaAccounts,quotaHistory,
+    ...(keys.length ? {quotaArchive:1} : {})});
 }

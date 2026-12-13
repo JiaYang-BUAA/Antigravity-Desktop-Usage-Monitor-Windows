@@ -86,6 +86,17 @@
     });
     if (relevant) reconcile();
   });
+  // Wake the backend on navigation, restore and likely submits. Do not
+  // relay keystrokes, text or UI events from unrelated editors.
+  function wake() { window.__antigravityMonitorViewChanged?.(''); }
+  function submit(event) {
+    if (event.type === 'keydown' && (event.key !== 'Enter' || event.shiftKey || event.isComposing)) return;
+    if (event.type === 'click' && !event.target?.closest?.('button')) return;
+    if (event.target?.closest?.(boxSelector)) wake();
+  }
+  document.addEventListener?.('visibilitychange', wake);
+  document.addEventListener?.('keydown', submit, true);
+  document.addEventListener?.('click', submit, true);
   observer.observe(document.documentElement, {
     subtree: true,
     childList: true,
@@ -100,7 +111,7 @@
       reconcile(current);
       const monitor = window.__antigravityUsageMonitor;
       return { ready: Boolean(current.slot), conversationId: current.conversationId, model: current.model,
-        needsSnapshot, settings: monitor.getSettings(), ...monitor.getDemand() };
+        hidden: document.hidden, needsSnapshot, settings: monitor.getSettings(), ...monitor.getDemand() };
     },
     show(expected, snapshot) {
       const current = inspect();
@@ -112,6 +123,9 @@
     },
     dispose() {
       observer.disconnect();
+      document.removeEventListener?.('visibilitychange', wake);
+      document.removeEventListener?.('keydown', submit, true);
+      document.removeEventListener?.('click', submit, true);
       placeholderStyle.remove();
       delete window.__antigravityUsagePlacement;
       window.__antigravityUsageMonitor?.dispose();

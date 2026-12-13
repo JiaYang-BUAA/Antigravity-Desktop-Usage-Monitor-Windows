@@ -118,6 +118,68 @@ function Request-IdleAppExit([Diagnostics.Process]$Process) {
     return $false
 }
 
+function Confirm-UpdateRecovery {
+    # Only the timer can authorize a restart. Escape, Cancel, the close button
+    # and a missing interactive desktop all leave the updated app untouched.
+    if (![Environment]::UserInteractive) { return $false }
+    Add-Type -AssemblyName System.Windows.Forms
+    $dialog = [Windows.Forms.Form]::new()
+    $timer = [Windows.Forms.Timer]::new()
+    try {
+        $dialog.Text = 'Antigravity Usage Monitor'
+        $dialog.StartPosition = 'CenterScreen'
+        $dialog.FormBorderStyle = 'FixedDialog'
+        $dialog.MinimizeBox = $false
+        $dialog.MaximizeBox = $false
+        $dialog.ShowInTaskbar = $true
+        $dialog.TopMost = $true
+        $dialog.AutoSize = $true
+        $dialog.AutoSizeMode = 'GrowAndShrink'
+        $stack = [Windows.Forms.FlowLayoutPanel]::new()
+        $stack.AutoSize = $true
+        $stack.FlowDirection = 'TopDown'
+        $stack.WrapContents = $false
+        $stack.Padding = [Windows.Forms.Padding]::new(16)
+        $label = [Windows.Forms.Label]::new()
+        $label.AutoSize = $true
+        $template = "Antigravity 已更新，将在 {0} 秒后重开以恢复监视栏。`n`n如需保留当前窗口，请取消本次重开。"
+        $label.Text = $template -f 8
+        $cancel = [Windows.Forms.Button]::new()
+        $cancel.AutoSize = $true
+        $cancel.Margin = [Windows.Forms.Padding]::new(3,16,3,3)
+        $cancel.Text = '取消重开'
+        $cancel.DialogResult = 'Cancel'
+        $dialog.CancelButton = $cancel
+        $stack.Controls.Add($label)
+        $stack.Controls.Add($cancel)
+        $dialog.Controls.Add($stack)
+        $clock = [Diagnostics.Stopwatch]::new()
+        $timer.Interval = 200
+        $timer.Add_Tick({
+            $left = 8 - [Math]::Floor($clock.Elapsed.TotalSeconds)
+            if ($left -le 0) {
+                $timer.Stop()
+                $dialog.DialogResult = 'OK'
+            } else {
+                $label.Text = $template -f $left
+            }
+        })
+        $dialog.Add_Shown({ $clock.Start(); $timer.Start() })
+        return ($dialog.ShowDialog() -eq [Windows.Forms.DialogResult]::OK)
+    } finally {
+        $timer.Dispose()
+        $dialog.Dispose()
+    }
+}
+
+function Test-RecoveryCandidate($Candidate, $Process, [datetime]$Since, [string]$PreviousVersion) {
+    $apps = @(Get-AntigravityMainProcess)
+    return ($apps.Count -eq 1 -and $apps[0].ProcessId -eq $Process.Id -and !$Process.HasExited -and
+        $apps[0].CreationDate -eq $Candidate.CreationDate -and
+        ([datetime]::Now - $Candidate.CreationDate).TotalSeconds -le 60 -and
+        (Test-UpdateRestart $apps[0] $Since $PreviousVersion))
+}
+
 function Invoke-UpdateRecovery($Candidate, $Process, [datetime]$Since, [string]$PreviousVersion) {
     # Allow the replacement window, agent service and tray to finish starting.
     # Never close a long-running instance or a second app launched by the user.
@@ -125,11 +187,11 @@ function Invoke-UpdateRecovery($Candidate, $Process, [datetime]$Since, [string]$
     if ($age -lt 0 -or $age -gt 60) { return 'changed' }
     if ($age -lt 8) { Start-Sleep -Seconds (8 - $age) }
     try {
-        $apps = @(Get-AntigravityMainProcess)
-        if ($apps.Count -ne 1 -or $apps[0].ProcessId -ne $Process.Id -or $Process.HasExited -or
-            $apps[0].CreationDate -ne $Candidate.CreationDate -or
-            ([datetime]::Now - $Candidate.CreationDate).TotalSeconds -gt 60 -or
-            !(Test-UpdateRestart $apps[0] $Since $PreviousVersion)) { return 'changed' }
+        if (!(Test-RecoveryCandidate $Candidate $Process $Since $PreviousVersion)) { return 'changed' }
+        if (!(Test-LocalAgentIdle)) { return 'busy-or-unavailable' }
+        if (!(Confirm-UpdateRecovery)) { return 'cancelled' }
+        if (!(Test-RecoveryCandidate $Candidate $Process $Since $PreviousVersion)) { return 'changed' }
+        # Request-IdleAppExit rechecks the active task status after the countdown.
         if (!(Request-IdleAppExit $Process)) { return 'busy-or-unavailable' }
         if (!$Process.WaitForExit(20000)) { return 'quit-timeout' }
         if (@(Get-AntigravityMainProcess).Count) { return 'another-instance' }

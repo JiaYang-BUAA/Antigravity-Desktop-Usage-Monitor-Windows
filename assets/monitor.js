@@ -8,7 +8,12 @@
   const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", autoUpdate: true, lowQuotaAlert: false, selected: ["weekRemaining", "totalTokens"]};
 
   const labels = {
-    lastOutputSpeed: ["输出速度", "Last output speed"],
+    lastOutputSpeed: ["输出速度", "Output speed"],
+    turnOutputSpeed: ["综合速度", "Turn average"],
+    firstTokenLatency: ["首字延迟", "First response"],
+    currentStreak: ["当前连续使用", "Current streak"],
+    longestStreak: ["历史最长连续使用", "Longest streak"],
+    archiveError: ["长期归档读写异常，部分历史可能缺失", "Local archive unavailable. History may be incomplete."],
     lowQuotaAlert: ["额度降至 10% 时提醒", "Notify when quota drops to 10%"],
     lowQuota: ["额度偏低", "Low quota"],
     retry: ["立即重试", "Retry now"], retrying: ["正在重试…", "Retrying…"],
@@ -24,6 +29,8 @@
     accountActivity: ["账号动态", "Account activity"], originalPost: ["查看原帖", "View post"], viewProfile: ["查看主页", "View profile"],
     activityUnavailable: ["暂时无法读取动态", "Activity unavailable"], activityStale: ["显示上次动态", "Showing cached post"],
     machineTranslation: ["机器翻译", "Machine translation"],
+    activityExpand: ["展开全文", "Read more"], activityCollapse: ["收起", "Show less"],
+    activitySource: ["显示原文", "Original"], activityChinese: ["显示译文", "Translation"],
     totalTokens: ["会话累计 Token", "Session tokens"], lastTokens: ["上次回答 Token", "Last reply tokens"],
     cacheRate: ["总缓存命中率", "Session cache hit rate"], lastCacheRate: ["上次回答缓存命中率", "Last reply cache hit rate"],
     executionMs: ["执行总耗时", "Execution time"], compactions: ["上下文压缩", "Context compactions"],
@@ -46,6 +53,13 @@
     updateRetryAt: ["暂时无法检查更新，将于 {time} 自动重试", "Could not check for updates. Retrying at {time}"],
     updateLimited: ["GitHub 请求次数已达上限，将于 {time} 自动重试", "GitHub rate limit reached. Retrying at {time}"],
     period: ["统计时段", "Date range"], dayRange: ["今日", "Today"], weekRange: ["近 7 天", "Last 7 days"], monthRange: ["近 30 天", "Last 30 days"],
+    quarterRange: ["近 90 天", "90 days"], halfRange: ["近半年", "180 days"], yearRange: ["近一年", "365 days"],
+    allRange: ["全部", "All"], customRange: ["自定义", "Custom"], applyRange: ["应用", "Apply"],
+    fromDate: ["开始日期", "From"], toDate: ["结束日期", "To"],
+    invalidDates: ["请选择有效的起止日期，结束日期不能晚于今天", "Choose valid dates in order, ending no later than today."],
+    usageYear: ["近一年 Token 活动", "Token activity · 365 days"], recordedDays: [" 天有记录", " days recorded"],
+    groupedWeeks: ["每 7 天汇总", "7-day groups"], groupedMonths: ["按月汇总", "Monthly"],
+    historyLimit: ["额度仅保留近 31 天采样", "Quota samples are kept for 31 days"],
     tokens: ["Token 用量", "Token usage"], remaining: ["额度剩余趋势", "Remaining quota trend"],
     trendInspect: ["移动指针、点击或用方向键查看采样", "Hover, click, or use the arrow keys to inspect samples"],
     trendLeft: ["剩余", "Remaining"], trendFirst: ["首个采样", "First sample"],
@@ -76,6 +90,8 @@
 
   const shortLabels = {
     lastOutputSpeed: ["速度", "Speed"],
+    turnOutputSpeed: ["均速", "Avg"], firstTokenLatency: ["首字", "First"],
+    currentStreak: ["连续", "Streak"], longestStreak: ["最长", "Best"],
     totalTokens: ["会话", "Session"], lastTokens: ["上轮", "Last"],
     cacheRate: ["缓存命中", "Cache hit"], lastCacheRate: ["上轮命中", "Last hit"],
     executionMs: ["耗时", "Run time"], compactions: ["压缩", "Compacts"],
@@ -163,7 +179,11 @@
     ".option input { width:14px; height:14px; flex:0 0 14px; margin:0 2px 0 0; cursor:pointer; }",
     ".state,.muted,.caption { color:var(--quiet); font-size:11.5px; font-weight:var(--regular); }",
     ".state.synced { color:var(--ok); } .state.stale { color:var(--caution); }",
-    ".activity-text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:8; overflow:hidden; overflow-wrap:anywhere; font-size:12px; margin:6px 0; }",
+    ".activity-text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; margin:6px 0; }",
+    ".activity-text:not(.full) { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:8; overflow:hidden; }",
+    ".activity-actions { display:flex; flex-wrap:wrap; gap:12px; }",
+    ".activity-actions button { background:transparent; border:0; padding:2px 0; font-size:11px; color:var(--activity-coral); }",
+    ".activity-actions button:hover { text-decoration:underline; text-underline-offset:2px; }",
     ".activity-footer { flex-wrap:wrap; margin-top:4px; }",
     ".activity-footer a { color:color-mix(in srgb,var(--activity-coral) 84%,var(--ink)); text-underline-offset:2px; }",
     ".row:has(.time-values) .option { flex:none; }",
@@ -176,6 +196,15 @@
     ".config { display:grid; gap:6px; } .config .line { min-height:29px; }",
     "select { min-height:27px; padding:2px 4px; max-width:100%; }",
     ".history-controls { flex-wrap:wrap; margin-bottom:6px; }",
+    ".period { gap:3px; margin:0; } .period .range { padding-inline:6px; font-size:12px; }",
+    ".custom-dates { display:flex; flex-wrap:wrap; align-items:center; gap:6px; width:100%; margin-top:4px; }",
+    ".custom-dates input,.custom-dates button { min-width:0; max-width:100%; background:var(--bg); border:1px solid var(--edge); padding:3px 6px; border-radius:6px; font-size:12px; }",
+    ".custom-dates button:hover { background:var(--tab-fill); } .custom-dates [role=alert] { color:var(--amber); width:100%; }",
+    ".year-scroll { overflow-x:auto; padding:3px 2px; container-type:inline-size; }",
+    ".year-grid { display:grid; min-width:253px; grid-template-columns:15px repeat(53,minmax(0,1fr)); grid-template-rows:14px repeat(7,1fr); gap:2px; align-items:center; font-size:9px; line-height:1; }",
+    ".year-grid .muted { font-size:inherit; text-align:center; } .year-grid .short-month { display:none; }",
+    "@container (max-width:405px) { .year-grid { gap:1px; } .year-grid .short-month { display:inline; } .year-grid .long-month { display:none; } }",
+    ".year-grid .stat-hour { height:auto; aspect-ratio:1; width:100%; border-radius:1.5px; } .year-grid span { white-space:nowrap; }",
     ".chart { contain:size; width:100%; aspect-ratio:520/146; min-height:90px; display:block; }",
     ".trend-plot { position:relative; } .trend-plot canvas { cursor:crosshair; border-radius:3px; }",
     ".trend-plot canvas:focus-visible { outline:2px solid var(--gray); outline-offset:1px; }",
@@ -265,6 +294,8 @@
   let opened = false;
   let activeTab = "overview";
   let rangeDays = 7;
+  let customOpen = false;
+  let customDates = null;
   let chartBucket = null;
   let trendSelection = null;
   let usageChart = "hourlyActivity";
@@ -410,6 +441,43 @@
     return bucket.name || bucket.id;
   }
 
+  const metricHints = {
+    totalTokens:["本会话已记录的输入和输出之和，输入包含缓存读取。","Recorded input (including cached reads) plus output in this chat."],
+    lastTokens:["上一次已完成回答的输入和输出总量。包含中间模型调用。","Input and output across all model calls in the last completed reply."],
+    lastOutputSpeed:["最近完成的模型步骤中，非思考输出 Token ÷ 首次可见至生成结束的秒数。短于 1 秒不估算。","Latest completed model step. Response tokens excluding thinking, divided by seconds from first visible output to generation end. Requires at least 1 s."],
+    legacySpeed:["旧日志缺少分项，按最近一次模型步骤的总输出和完整耗时估算。","Older log. Estimated from total output and full model step duration."],
+    turnOutputSpeed:["本轮已记录输出（含思考）÷ 整轮耗时。工具执行和等待也计时。","Recorded turn output including thinking, divided by elapsed time including tools and waits."],
+    firstTokenLatency:["从发送到首个模型步骤首次可见的估算时间，可能早于最终正文。缺少时间戳时留空。","Estimated time to the first visible model step after input. This can precede the final reply. Requires visibility timestamps."],
+    cacheRate:["本会话缓存读取 ÷ 全部输入，分项不完整时不计算。","Cached reads divided by total input in this chat. Requires complete counts."],
+    lastCacheRate:["上一次已完成回答的缓存读取 ÷ 该轮全部输入。","Cached reads divided by all input in the last completed reply."],
+    executionMs:["累加已结束轮次的耗时，含工具等待。≈ 表示完成时间由日志估算。","Sum of completed turn durations including tool waits. ≈ indicates an estimated end time."],
+    compactions:["本会话日志中识别到的上下文压缩次数。","Context compaction events found in the chat log."],
+    inputTokens:["本会话未缓存输入与缓存读取之和。","Uncached input plus cached reads in this chat."],
+    outputTokens:["本会话已记录的模型输出，含思考。","Recorded model output in this chat, including thinking."],
+    cacheReadTokens:["已复用的输入 Token，已计入输入总量。","Reused input tokens, already included in total input."],
+    today:["按本机时间从今天零点起汇总。","Local records since midnight today."],
+    week:["本机最近 7 个自然日的已记录用量，含今天。","Recorded local usage for the last 7 calendar days, including today."],
+    all:["本机日志与长期归档按小时合并，重叠时段只计算一次。","Local logs and archived hours combined. Overlapping hours count once."],
+    currentStreak:["按本机日期统计有 Token 用量的连续天数。今天尚无记录时从昨天回溯。","Consecutive local dates with recorded token use, ending yesterday if today has no record."],
+    longestStreak:["本机历史中连续有 Token 用量的最长天数。缺失日期会中断连续记录。","Longest streak of local dates with recorded token use. Gaps break a streak."],
+    weekRemaining:["当前模型对应的 7 天额度剩余比例，来自桌面客户端。","Remaining 7-day allowance for this model, reported by the desktop app."],
+    fiveRemaining:["当前模型对应的 5 小时额度剩余比例，来自桌面客户端。","Remaining 5-hour allowance for this model, reported by the desktop app."],
+    bucket:["此模型组的额度剩余比例，由桌面客户端提供。","Remaining allowance for this model group as reported by the desktop app."],
+    reset:["当前模型的本地重置时间，优先显示 5 小时窗口，其次为周窗口。","Local reset time for this model. The 5-hour window takes priority over the weekly window."],
+    resetEta:["距客户端报告的额度重置时间还有多久。","Time until the reset reported by the desktop app."],
+    plan:["客户端报告的当前账号订阅方案。","Current subscription reported by the desktop app."],
+    creditBalance:["客户端返回的 Google AI 点数余额，与模型额度分开计算。","Remaining Google AI credits, separate from model quotas."],
+  };
+  function metricTitle(entry) {
+    let id = entry.id;
+    if (id.startsWith("bucket:")) id = "bucket";
+    if (id.startsWith("reset:")) id = "resetEta";
+    if (id === "lastOutputSpeed" && snapshot.session?.outputSpeedEstimated) id = "legacySpeed";
+    const hint = metricHints[id]?.[settings.language === "en" ? 1 : 0];
+    const value = finite(entry.fullValue) ? entry.fullValue.toLocaleString(locale()) : entry.value;
+    return (entry.fullLabel || entry.label) + (entry.resetAt || entry.live ? "" : " · " + value) + (hint ? "\n" + hint : "");
+  }
+
   function metric(id, value, fullValue) {
     return {id, label: t(id), shortLabel: t(id, true), value, fullValue};
   }
@@ -421,6 +489,9 @@
       metric("totalTokens", tokens(session.totalTokens), session.totalTokens),
       metric("lastTokens", tokens(session.lastTokens), session.lastTokens),
       metric("lastOutputSpeed", finite(session.lastOutputSpeed) ? oneDecimal(session.lastOutputSpeed) + " tok/s" : "--"),
+      {...metric("turnOutputSpeed", finite(session.turnOutputSpeed) ? oneDecimal(session.turnOutputSpeed) + " tok/s" : "--"), live:session.speedRunning},
+      metric("firstTokenLatency", finite(session.firstTokenLatencyMs) ? (session.firstTokenLatencyMs < 1000
+        ? Math.round(session.firstTokenLatencyMs) + " ms" : oneDecimal(session.firstTokenLatencyMs / 1000) + " s") : "--"),
       metric("cacheRate", percent(session.cacheRate)),
       metric("lastCacheRate", percent(session.lastCacheRate)),
       metric("executionMs", finite(session.executionMs) ? approximation + duration(session.executionMs) : "--"),
@@ -433,7 +504,12 @@
 
   function localMetrics() {
     const totals = snapshot.totals || {};
-    return ["today", "week", "all"].map(id => metric(id, tokens(totals[id]), totals[id]));
+    const counts = ["today", "week", "all"].map(id => metric(id, tokens(totals[id]), totals[id]));
+    for (const id of ["currentStreak","longestStreak"]) {
+      const n = totals[id];
+      counts.push(metric(id,finite(n) ? n + (settings.language === "zh" ? " 天" : n === 1 ? " day" : " days") : "--"));
+    }
+    return counts;
   }
 
   function quotaMetrics() {
@@ -496,7 +572,9 @@
     if (entry.fullLabel) input.setAttribute("aria-label", entry.fullLabel);
     const value = element("span", "row-value", entry.value);
     if (entry.resetAt) value.dataset.resetAt = String(entry.resetAt);
-    if (finite(entry.fullValue)) value.title = entry.fullValue.toLocaleString(locale());
+    node.title = metricTitle(entry);
+    input.setAttribute("aria-description",node.title);
+    if (entry.live) value.dataset.liveSpeed = "";
     node.append(label);
     if (timestamp) {
       const dates = element("span", "time-values");
@@ -556,7 +634,7 @@
       /Remaining$|^(bucket:|reset|plan$|creditBalance$)/.test(id));
     const warning = failed ? t(snapshot.quota.readAt ? "stale" : "unavailable") : null;
     const notice = quotaNotice();
-    const signature = JSON.stringify([settings.language, settings.minimal, warning, notice, items]);
+    const signature = JSON.stringify([settings.language, settings.minimal, warning, notice, items, snapshot.session?.outputSpeedEstimated]);
     if (signature === lastSummary) return;
     lastSummary = signature;
     summary.replaceChildren(...items.map(item => {
@@ -565,8 +643,8 @@
       const value = element("strong", "", item.value);
       if (item.resetAt) value.dataset.resetAt = String(item.resetAt);
       cell.append(value);
-      cell.title = (item.fullLabel || item.label) + " · " +
-        (finite(item.fullValue) ? item.fullValue.toLocaleString(locale()) : item.value);
+      cell.title = metricTitle(item);
+      if (item.live) value.dataset.liveSpeed = "";
       return cell;
     }));
     if (!items.length) summary.append(element("span", "", t("noMetrics")));
@@ -587,7 +665,16 @@
       (warning ? " · " + warning : ""));
   }
 
+  let activityView = {};
+  const activityResize = new ResizeObserver(entries => {
+    for (const {target} of entries) {
+      if (!target.isConnected || !target.clientHeight) continue;
+      const toggle = target.nextElementSibling.firstElementChild;
+      toggle.hidden = !target.classList.contains("full") && target.scrollHeight <= target.clientHeight + 1;
+    }
+  });
   function renderActivity() {
+    activityResize.disconnect();
     const activity = snapshot.activity;
     const status = activity?.status === "stale" ? "activityStale"
       : activity?.status === "unavailable" ? "activityUnavailable" : "syncing";
@@ -604,13 +691,46 @@
     link.rel = "noopener noreferrer";
     link.dataset.activityLink = "";
     if (post) {
+      if (activityView.id !== post.id) activityView = {id:post.id, full:false, source:false};
       const translated = settings.language === "zh" && post.textZh;
-      card.append(element("p", "activity-text", translated || post.text));
+      const copy = element("p", "activity-text");
+      copy.id = "activity-copy";
+      const actions = element("div", "activity-actions");
+      const expand = element("button"), source = element("button");
+      expand.type = source.type = "button";
+      expand.hidden = !activityView.full;
+      expand.dataset.activityLink = "expand";
+      source.dataset.activityLink = "source";
+      expand.setAttribute("aria-controls", copy.id);
+      source.setAttribute("aria-controls", copy.id);
+      actions.append(expand);
+      if (translated) actions.append(source);
+      card.append(copy, actions);
       const stamp = element("time", "", time(post.postedAt));
       stamp.dateTime = new Date(post.postedAt).toISOString();
       const meta = element("span");
-      meta.append(stamp);
-      if (translated) meta.append(" · " + t("machineTranslation"));
+      const showPost = () => {
+        const chinese = translated && !activityView.source;
+        copy.textContent = chinese ? post.textZh : post.text;
+        copy.classList.toggle("full", activityView.full);
+        expand.textContent = t(activityView.full ? "activityCollapse" : "activityExpand");
+        expand.setAttribute("aria-expanded", String(activityView.full));
+        source.textContent = t(activityView.source ? "activityChinese" : "activitySource");
+        meta.replaceChildren(stamp);
+        if (chinese) meta.append(" · " + t("machineTranslation"));
+        // Also remeasure when switching between equally tall clamped versions.
+        activityResize.unobserve(copy);
+        activityResize.observe(copy);
+      };
+      expand.addEventListener("click", () => {
+        activityView.full = !activityView.full;
+        showPost();
+      });
+      source.addEventListener("click", () => {
+        activityView.source = !activityView.source;
+        showPost();
+      });
+      showPost();
       footer.append(meta);
     }
     footer.append(link);
@@ -628,6 +748,7 @@
     sessionCard.append(...sessionMetrics().map(entry => row(entry)));
     const localCard = section(t("local"));
     localCard.classList.add("local");
+    if (snapshot.totals?.archiveError) localCard.append(element("p", "muted", t("archiveError")));
     localCard.append(...localMetrics().map(entry => row(entry)));
     stack.append(sessionCard, localCard, renderActivity());
 
@@ -739,23 +860,64 @@
   }
 
 
-  function rangeStart() {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    start.setDate(start.getDate() - rangeDays + 1);
-    return +start;
+  function localDay(at, offset = 0) {
+    const date = new Date(at);
+    return +new Date(date.getFullYear(), date.getMonth(), date.getDate() + offset);
   }
 
-  function historyTokens(records, start) {
+  function dateKey(at) {
+    const date = new Date(at);
+    return [date.getFullYear(), ...[date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, "0"))].join("-");
+  }
+
+  function parseDates(from, to, now) {
+    const start = Date.parse(from + "T00:00");
+    const last = Date.parse(to + "T00:00");
+    if (!finite(start) || !finite(last) || dateKey(start) !== from || dateKey(last) !== to ||
+        start > last || last > now || start < 0) return null;
+    return {start, last};
+  }
+
+  // The end is exclusive for completed days. Calendar arithmetic keeps both
+  // short and long days intact across daylight-saving transitions.
+  function historyPeriod(days, dates, records, now) {
+    let start = localDay(now);
+    let end = now;
+    if (days === -1 && dates) {
+      start = dates.start;
+      end = Math.min(now, localDay(dates.last, 1) - 1);
+    } else if (days === 0) {
+      for (const record of records) {
+        if (finite(record.time) && record.time >= 0 && record.time < start && finite(record.total)) start = localDay(record.time);
+      }
+    } else start = localDay(now, 1 - days);
+    const span = Math.round((localDay(end) - start) / 86400000) + 1;
+    return {start, end, span};
+  }
+
+  function historyTokens(records, {start, end, span}) {
     const summed = new Map();
     for (const record of records) {
-      if (!finite(record.time) || record.time < start || !finite(record.total)) continue;
+      if (!finite(record.time) || record.time < start || record.time > end || !finite(record.total)) continue;
       const bucket = new Date(record.time);
-      if (rangeDays === 1) bucket.setMinutes(0, 0, 0);
+      if (span === 1) bucket.setMinutes(0, 0, 0);
       else bucket.setHours(0, 0, 0, 0);
       summed.set(+bucket, (summed.get(+bucket) || 0) + record.total);
     }
     return [...summed].sort((a, b) => a[0] - b[0]);
+  }
+
+  function trendBars(points, {start, span}) {
+    if (span <= 60) return points;
+    const bars = new Map();
+    for (const [at, value] of points) {
+      const day = new Date(at);
+      const key = span > 371 ? +new Date(day.getFullYear(), day.getMonth(), 1)
+        : localDay(start, 7 * Math.floor(Math.round((at - start) / 86400000) / 7));
+      const time = Math.max(start, key);
+      bars.set(time, (bars.get(time) ?? 0) + value);
+    }
+    return [...bars];
   }
 
   const chartDrawers = new WeakMap();
@@ -849,15 +1011,15 @@
     return parts.join(" · ");
   }
 
-  function drawChart(context, W, H, points, start, trend) {
+  function drawChart(context, W, H, points, {start, end, span}, trend) {
     const colors = getComputedStyle(theme);
-    const end = Date.now();
     const high = trend ? 1 : Math.max(1, ...points.map(point => point[1]));
     context.font = `${colors.fontWeight} 12px ${colors.fontFamily}`;
     const labels = [0, .5, 1].map(fraction => trend ? percent(100 * fraction) : tokens(high * fraction));
     const xMin = Math.ceil(Math.max(...labels.map(label => context.measureText(label).width))) + 10;
     const xMax = W - 6, yMin = 12, yMax = H - 22;
-    const getX = n => xMin + (xMax - xMin) * (n - start) / Math.max(1, end - start);
+    const axisEnd = trend ? end : localDay(end, 1);
+    const getX = n => xMin + (xMax - xMin) * (n - start) / Math.max(1, axisEnd - start);
     const getY = n => yMax - (yMax - yMin) * n / high;
     const color = name => colors.getPropertyValue(name).trim();
     context.lineWidth = 1;
@@ -874,9 +1036,9 @@
     }
     context.fillStyle = color("--quiet");
     context.textAlign = "left";
-    context.fillText(time(start, rangeDays !== 1), xMin, H - 4);
+    context.fillText(span > 60 ? dateKey(start) : time(start, span !== 1), xMin, H - 4);
     context.textAlign = "right";
-    context.fillText(time(end, rangeDays !== 1), xMax, H - 4);
+    context.fillText(span > 60 ? dateKey(end) : time(end, span !== 1), xMax, H - 4);
     if (trend) {
       context.strokeStyle = color("--quota-teal");
       context.lineWidth = 2;
@@ -908,15 +1070,20 @@
       return {xMin, xMax, getX, getY, end};
     }
     context.fillStyle = color("--usage-blue");
-    const width = Math.max(3, Math.min(22, (xMax - xMin) / (rangeDays === 1 ? 25 : rangeDays + 1) - 4));
     for (const point of points) {
-      const x = Math.min(xMax - width, getX(point[0]));
+      const date = new Date(point[0]);
+      const next = span === 1 ? point[0] + 3600000 : span > 371 ? +new Date(date.getFullYear(), date.getMonth() + 1, 1)
+        : localDay(point[0], span > 60 ? 7 : 1);
+      const slot = getX(Math.min(next, axisEnd)) - getX(point[0]);
+      const width = Math.max(1, Math.min(22, slot * .75));
+      const x = Math.min(xMax - width, getX(point[0]) + Math.max(0, (slot - width) / 2));
       const y = getY(point[1]);
       context.fillRect(x, y, width, yMax - y);
     }
   }
 
-  function chart(card, points, start, bucket, expanded) {
+  function chart(card, points, period, bucket, expanded) {
+    const {start, span} = period;
     if (!points.length) {
       card.append(element("p", "muted", t("noHistory")));
       return;
@@ -977,12 +1144,13 @@
         select(Math.max(0, Math.min(last, choices[event.key])));
       });
       watchChart(canvas, (ctx, width, height) => {
-        axes = drawChart(ctx, width, height, points, start, true);
+        axes = drawChart(ctx, width, height, points, period, true);
         updatePoint();
       });
     } else {
       card.append(canvas);
-      watchChart(canvas, (ctx, width, height) => drawChart(ctx, width, height, points, start, false));
+      const bars = trendBars(points, period);
+      watchChart(canvas, (ctx, width, height) => drawChart(ctx, width, height, bars, period, false));
     }
 
     const detail = element("details");
@@ -1000,7 +1168,7 @@
       for (let i = points.length - 1; i >= first; i--) {
         const [at, value] = points[i];
         const row = element("tr");
-        row.append(element("td", "", time(at)), element("td", "", trend ? percent(100 * value) : value.toLocaleString(locale())));
+        row.append(element("td", "", !trend && span > 1 ? dateKey(at) : time(at)), element("td", "", trend ? percent(100 * value) : value.toLocaleString(locale())));
         rows.append(row);
       }
     }
@@ -1071,6 +1239,10 @@
         grid.append(point);
       }
     }
+    card.append(grid, heatLegend());
+  }
+
+  function heatLegend() {
     const key = element("div", "heat-key", t("lowActivity"));
     key.setAttribute("aria-hidden", "true");
     for (const strength of [8, 34, 55, 77, 100]) {
@@ -1079,7 +1251,7 @@
       key.append(shade);
     }
     key.append(t("highActivity"), element("i", "missing"), t("noPoint"));
-    card.append(grid, key);
+    return key;
   }
 
   function renderDailyTokens(card, rows, formatDay) {
@@ -1232,28 +1404,157 @@
     return card;
   }
 
+  function renderYear(previous) {
+    const now = Date.now();
+    const start = localDay(now, -364);
+    const daily = historyTokens(snapshot.history ?? [], {start, end:now, span:365});
+    const values = new Map(daily);
+    const highest = Math.max(1, ...values.values());
+    const key = start + ":" + locale();
+    const reuse = previous?.dataset.year === key;
+    const card = reuse ? previous : section(t("usageYear"));
+    if (!reuse) {
+      card.dataset.year = key;
+      card.classList.add("stats-card");
+      const caption = element("div", "subhead");
+      const scroll = element("div", "year-scroll");
+      const grid = element("div", "year-grid");
+      const detail = element("div", "muted stat-point-detail", t("inspectDays"));
+      const offset = (new Date(start).getDay() + 6) % 7;
+      const months = new Intl.DateTimeFormat(locale(), {month:"short"});
+      for (const [i, label] of (settings.language === "zh" ? ["一","三","五","日"] : ["M","W","F","S"]).entries()) {
+        const weekday = element("span", "muted", label);
+        weekday.style.gridArea = (2 + 2 * i) + " / 1";
+        grid.append(weekday);
+      }
+      for (let i = 0; i < 365; i++) {
+        const date = new Date(localDay(start, i));
+        const column = Math.floor((i + offset) / 7) + 2;
+        if (date.getDate() === 1 && column <= 53) {
+          const label = element("span", "muted");
+          label.append(element("span", "long-month", months.format(date)), element("span", "short-month", date.getMonth() + 1));
+          label.style.gridArea = "1 / " + Math.min(column, 52) + " / 2 / span 3";
+          grid.append(label);
+        }
+        const point = statPoint("stat-hour", "", "year-" + i);
+        point.style.gridArea = ((i + offset) % 7 + 2) + " / " + column;
+        point.tabIndex = i === 364 ? 0 : -1;
+        grid.append(point);
+      }
+      function inspect(event) {
+        const point = event.target.closest(".stat-hour");
+        if (!point) return;
+        detail.textContent = point.title;
+        if (event.type === "focusin") {
+          grid.querySelector('[tabindex="0"]').tabIndex = -1;
+          point.tabIndex = 0;
+        }
+      }
+      for (const type of ["pointerover", "click", "focusin"]) grid.addEventListener(type, inspect);
+      grid.addEventListener("keydown", event => {
+        const delta = {ArrowRight:7, ArrowLeft:-7, ArrowDown:1, ArrowUp:-1};
+        if (!Object.hasOwn(delta, event.key)) return;
+        event.preventDefault();
+        const index = Number(event.target.dataset.statPoint.slice(5)) + delta[event.key];
+        grid.querySelector('[data-stat-point="year-' + index + '"]')?.focus();
+      });
+      scroll.append(grid);
+      card.append(caption, scroll, heatLegend(), detail);
+      requestAnimationFrame(() => { scroll.scrollLeft = scroll.scrollWidth; });
+    }
+    const caption = dateKey(start) + " – " + dateKey(now) + " · " + values.size + t("recordedDays");
+    const subhead = card.querySelector(".subhead");
+    if (caption !== subhead.textContent) subhead.textContent = caption;
+    // Keep all 365 controls and the user's keyboard position when a new token arrives.
+    card.querySelectorAll(".stat-hour").forEach((point, i) => {
+      const at = localDay(start, i);
+      const value = values.get(at);
+      const strength = finite(value) ? (value ? 25 + 75 * Math.sqrt(value / highest) : 8).toFixed(1) + "%" : "";
+      if (reuse && point.dataset.value === String(value) && point.style.getPropertyValue("--strength") === strength) return;
+      const label = dateKey(at) + " · " + (finite(value) ? value.toLocaleString(locale()) + " Token" : t("noPoint"));
+      point.dataset.value = String(value);
+      point.title = label;
+      point.setAttribute("aria-label", label);
+      point.toggleAttribute("data-empty", !finite(value));
+      point.style.setProperty("--strength", strength);
+      if (shadow.activeElement === point || point.matches(":hover")) card.querySelector(".stat-point-detail").textContent = label;
+    });
+    return card;
+  }
+
   function renderPeriod() {
-    const period = element("div", "history-controls");
+    const period = element("div", "history-controls period");
     period.setAttribute("role", "group");
     period.setAttribute("aria-label", t("period"));
-    for (const [days, label] of [[1, "dayRange"], [7, "weekRange"], [30, "monthRange"]]) {
+    for (const [days, label] of [[1, "dayRange"], [7, "weekRange"], [30, "monthRange"], [90, "quarterRange"],
+      [180, "halfRange"], [365, "yearRange"], [0, "allRange"], [-1, "customRange"]]) {
       const button = element("button", "range", t(label));
       button.type = "button";
       button.dataset.range = String(days);
+      if (days === -1) button.setAttribute("aria-expanded", String(customOpen));
       button.setAttribute("aria-pressed", String(days === rangeDays));
       period.append(button);
+    }
+    if (customOpen) {
+      const now = Date.now();
+      const dates = element("div", "custom-dates");
+      const current = historyPeriod(rangeDays, customDates, snapshot.history ?? [], now);
+      function dateInput(label, at) {
+        const input = element("input");
+        input.type = "date";
+        input.setAttribute("aria-label", t(label));
+        input.value = dateKey(at);
+        input.max = dateKey(now);
+        return input;
+      }
+      const from = dateInput("fromDate", customDates?.start ?? current.start);
+      const to = dateInput("toDate", customDates?.last ?? current.end);
+      const error = element("span");
+      error.setAttribute("role", "alert");
+      error.hidden = true;
+      const apply = element("button", "", t("applyRange"));
+      apply.type = "button";
+      function applyDates() {
+        const result = parseDates(from.value, to.value, Date.now());
+        if (!result) {
+          error.hidden = false;
+          error.textContent = t("invalidDates");
+          return;
+        }
+        customDates = result;
+        rangeDays = -1;
+        trendSelection = null;
+        render(true);
+        error.hidden = true;
+      }
+      apply.addEventListener("click", applyDates);
+      dates.addEventListener("keydown", event => {
+        if (event.key === "Enter" && event.target !== apply) {
+          event.preventDefault();
+          applyDates();
+        }
+      });
+      dates.append(from, "–", to, apply, error);
+      period.append(dates);
     }
     return period;
   }
 
-  function renderTokenHistory(start, expanded) {
-    const tokenCard = section(t("tokens"));
+  function renderTokenHistory(period, expanded) {
+    const points = historyTokens(snapshot.history || [], period);
+    const amount = points.length ? points.reduce((sum, point) => sum + point[1], 0) : null;
+    const number = element("span", "", tokens(amount));
+    if (amount !== null) number.title = amount.toLocaleString(locale()) + " Token";
+    const tokenCard = section(t("tokens"), number);
     tokenCard.classList.add("usage");
-    chart(tokenCard, historyTokens(snapshot.history || [], start), start, null, expanded);
+    const grouping = period.span > 371 ? "groupedMonths" : period.span > 60 ? "groupedWeeks" : null;
+    const dates = dateKey(period.start) + " – " + dateKey(period.end);
+    tokenCard.append(element("div", "subhead", dates + (grouping ? " · " + t(grouping) : "")));
+    chart(tokenCard, points, period, null, expanded);
     return tokenCard;
   }
 
-  function renderQuotaHistory(start, expanded) {
+  function renderQuotaHistory(period, expanded) {
     const quotaCard = section(t("remaining"));
     quotaCard.classList.add("quota");
 
@@ -1278,44 +1579,53 @@
       quotaCard.append(controls);
     }
     const now = Date.now();
-    const samples = quotaTrendPoints(snapshot.quotaHistory || [], selected, now);
-    if (samples.length) {
+    const samples = quotaTrendPoints(snapshot.quotaHistory || [], selected, period.end);
+    const oldest = now - 31 * 86400000;
+    // All quota observations remain accessible even when there are no token logs.
+    if (rangeDays === 0 || period.start < oldest) quotaCard.append(element("div", "subhead", t("historyLimit")));
+    const start = Math.max(oldest, rangeDays === 0 && samples.length ? localDay(samples[0][0]) : period.start);
+    if (samples.length && period.end >= localDay(now)) {
       const rate = snapshot.quota?.stale ? null : hourlyQuotaRate(samples, now);
       const value = rate === null ? t("trendRateUnknown") : rate.toLocaleString(locale(), {maximumFractionDigits:2}) + t("trendRateUnit");
       quotaCard.append(element("div", "caption", t("trendRate") + " · " + value));
     }
-    chart(quotaCard, samples.filter(point => point[0] >= start), start, selected, expanded);
+    const span = Math.round((localDay(period.end) - localDay(start)) / 86400000) + 1;
+    chart(quotaCard, samples.filter(point => point[0] >= start), {...period, start, span}, selected, expanded);
     return quotaCard;
   }
 
   function historySignatures() {
     historyHour = new Date().setMinutes(0, 0, 0);
     const base = [settings.language, theme.hasAttribute("data-dark")];
+    const period = rangeDays === -1 ? customDates : rangeDays;
     return [
       [historyHour, statsRevision, usageChart],
-      [rangeDays],
-      [historyHour, statsRevision, rangeDays],
-      [historyHour, quotaRevision, rangeDays, chartBucket, activeGroup()?.id, snapshot.quota?.stale,
+      [period, customOpen, customOpen ? localDay(historyHour) : null],
+      [historyHour, statsRevision, period],
+      [historyHour, quotaRevision, period, chartBucket, activeGroup()?.id, snapshot.quota?.stale,
         groups().map(group => [group.id, group.name, group.buckets.map(b => [b.id, b.name, b.windowHours])])],
+      [localDay(historyHour), statsRevision],
     ].map(key => JSON.stringify([base, key]));
   }
 
   function renderHistory(details, keys) {
     // Updating the local log must not rebuild the quota canvas or close its selector.
     const layout = body.firstElementChild || body.appendChild(element("div", "stack"));
-    const start = rangeStart();
+    const period = historyPeriod(rangeDays, customDates, snapshot.history ?? [], Date.now());
     const cards = [
       renderUsageStats, renderPeriod,
-      () => renderTokenHistory(start, details.has("token")),
-      () => renderQuotaHistory(start, details.has("quota")),
+      () => renderTokenHistory(period, details.has("token")),
+      () => renderQuotaHistory(period, details.has("quota")),
+      renderYear,
     ];
     cards.forEach((build, index) => {
       if (historyKeys?.[index] === keys[index]) return;
       const previous = layout.children[index];
-      if (!previous) layout.append(build());
-      else {
+      const next = build(previous);
+      if (!previous) layout.append(next);
+      else if (previous !== next) {
         for (const canvas of previous.querySelectorAll("canvas")) chartResize.unobserve(canvas);
-        previous.replaceWith(build());
+        previous.replaceWith(next);
       }
     });
     historyKeys = keys;
@@ -1351,6 +1661,14 @@
       ring.title = remaining === null ? t("syncing") : t("refreshedIn") + " " + Math.ceil(remaining / 1000) + " " + t("seconds");
     }
     const visible = opened && activeTab === "overview" ? shadow : summary;
+    const current = snapshot.session;
+    if (current?.speedRunning && finite(current.turnStartedAt) && current.turnOutputTokens > 0) {
+      const ms = Date.now() - current.turnStartedAt;
+      const caption = ms >= 1000 ? oneDecimal(current.turnOutputTokens * 1000 / ms) + " tok/s" : "--";
+      for (const value of visible.querySelectorAll("[data-live-speed]")) {
+        if (value.textContent !== caption) value.textContent = caption;
+      }
+    }
     for (const value of visible.querySelectorAll("[data-reset-at]")) {
       const caption = resetEta(Number(value.dataset.resetAt));
       if (value.textContent !== caption) value.textContent = caption;
@@ -1441,7 +1759,7 @@
       panel.hidden = false;
       if (popover) panel.showPopover();
       render(true);
-      if (activeTab === "history") wakeMonitor();
+      wakeMonitor();
     } else {
       if (popover && panel.matches(":popover-open")) panel.hidePopover();
       panel.hidden = true;
@@ -1474,7 +1792,11 @@
     }
     const value = event.target.closest("[data-range]")?.dataset.range;
     if (!value) return;
-    rangeDays = Number(value);
+    if (value === "-1") customOpen = !customOpen;
+    else {
+      customOpen = false;
+      rangeDays = Number(value);
+    }
     render(true);
   });
   body.addEventListener("change", event => {
@@ -1546,6 +1868,18 @@
     else tick();
   }, 1000);
 
+  function readQuotaBlocks(blocks) {
+    const points = [];
+    for (const {ids, resets, rows} of blocks) {
+      for (const row of rows) {
+        const point = {time:row[0], buckets:Object.fromEntries(ids.map((id,i) => [id,row[i+1]]))};
+        if (resets) point.resets = Object.fromEntries(resets.map((id,i) => [id,row[i+1+ids.length]]));
+        points.push(point);
+      }
+    }
+    return points;
+  }
+
   window[key] = {
     prepareContext(model) {
       setOpen(false);
@@ -1580,9 +1914,11 @@
         trendSelection = null;
         quotaRevision++;
       }
-      if (value.quotaPatch) {
-        const {replace, from, points} = value.quotaPatch;
-        quotaHistory = replace ? points : quotaHistory.filter(point => point.time >= from).concat(points);
+      const {quotaPatch, ...next} = value;
+      if (quotaPatch) {
+        const {replace, from, points, blocks} = quotaPatch;
+        quotaHistory = blocks ? readQuotaBlocks(blocks) : replace ? points :
+          quotaHistory.filter(point => point.time >= from).concat(points);
         quotaRevision++;
       }
       if (value.stats) {
@@ -1591,7 +1927,7 @@
         statsRevision++;
       }
       if (value.retryAcknowledged) retryQueued = false;
-      snapshot = {...value, stats, history, quotaHistory};
+      snapshot = {...next, stats, history, quotaHistory};
       expireQuota();
       render();
     },
@@ -1612,6 +1948,7 @@
       this.unmount();
       chartResize.disconnect();
       resize.disconnect();
+      activityResize.disconnect();
       listeners.abort();
       clearInterval(timer);
       delete window[key];

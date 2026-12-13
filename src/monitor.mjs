@@ -6,7 +6,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { listPages, PageSession } from './cdp.mjs';
-import { quotaPatch } from './history-sync.mjs';
+import { quotaPatch, WindowRefresh } from './history-sync.mjs';
+import { UsageArchive } from './usage-archive.mjs';
+import { refreshCadence, nextDelay, recoverAfterExit } from './runtime.mjs';
 import { locateDesktopPorts, selectQuotaGroup } from './quota.mjs';
 import { createQuotaReader, readDesktopQuota } from './renderer-quota.mjs';
 import { SessionStore } from './sessions.mjs';
@@ -54,11 +56,12 @@ async function monitor() {
     throw new Error('Launch the monitor via scripts/launch.ps1');
   }
 
-  const [uiScript, placement, data, packageText] = await Promise.all([
+  const [uiScript, placement, data, packageText, archive] = await Promise.all([
     readFile(new URL('monitor.js', assets), 'utf8'),
     readFile(new URL('placement.js', assets), 'utf8'),
     loadState(stateDir),
     readFile(packageFile, 'utf8'),
+    new UsageArchive(stateDir).load(),
   ]);
   const { version } = JSON.parse(packageText);
   const installDirectory = dirname(fileURLToPath(packageFile));
@@ -67,6 +70,12 @@ async function monitor() {
   const updateAbort = new AbortController();
   const revision = createHash('sha256').update(uiScript).update(placement).digest('hex');
   const sessions = new Map();
+  const results = new Map();
+  const windows = new WindowRefresh(async target => {
+    const result = await cyclePage(target);
+    if (sessions.has(target.id)) results.set(target.id,result);
+    else results.delete(target.id);
+  });
   const readCurrentQuota = createQuotaReader({ locate: verifyDesktop, getPage, healthyProcess });
   let quota = data.quotaAccounts[data.accountTag]?.reading ? fallbackQuota(data, null, null) : null;
   let quotaHistory = [];
@@ -94,6 +103,19 @@ async function monitor() {
   let viewChanged = false;
   let wakeOnViewChange;
   let lastCycleAt = Date.now();
+  let fastUntil = 0;
+  let lastScanStarted = 0;
+
+  function cadence() {
+    return refreshCadence([...sessions.values()], sessionStore.hasRunning, Date.now() < fastUntil);
+  }
+
+  function pageChanged() {
+    const now = Date.now();
+    fastUntil = now + 12000;
+    nextLogScanAt = Math.min(nextLogScanAt, Math.max(now,lastScanStarted + 1000));
+    requestViewRefresh();
+  }
 
   function requestViewRefresh() {
     viewChanged = true;
@@ -156,10 +178,14 @@ async function monitor() {
   async function save(flush = false) {
     if (!flush && Date.now() < retrySaveAt) return;
     const flushTimestamp = flush && lastSave.quotaAccounts !== data.quotaAccounts;
-    if (!flushTimestamp && !needsStateSave(lastSave, data)) return;
+    if (!data.quotaMigrationPending && !flushTimestamp && !needsStateSave(lastSave, data)) {
+      retrySaveAt = 0;
+      return;
+    }
     const snapshot = { ...data };
     try {
       await saveState(stateDir, snapshot);
+      delete data.quotaMigrationPending;
       lastSave = snapshot;
       retrySaveAt = 0;
     } catch (error) {
@@ -230,11 +256,12 @@ async function monitor() {
       if (!session.watching) {
         // Older renderers can keep using the regular refresh if the binding is unavailable.
         session.watching = true;
-        await session.watchViewChanges(requestViewRefresh).catch(() => {});
+        session.notifies = await session.watchViewChanges(pageChanged).then(() => true,() => false);
       }
       let view = await session.evaluate(`window.__antigravityUsageMonitor &&
         window.__antigravityUsagePlacement?.revision === ${JSON.stringify(revision)}
           ? window.__antigravityUsagePlacement.inspect() : null`);
+      if (sessions.get(target.id) !== session) return {mounted:false,matched:false};
       if (!view) {
         session.statsSignature = undefined;
         const settings = JSON.stringify(data.settings);
@@ -249,12 +276,14 @@ async function monitor() {
         })()`);
       }
 
+      if (sessions.get(target.id) !== session) return {mounted:false,matched:false};
       if (!view?.ready) {
         session.mounted = false;
         return { mounted: false, matched: false };
       }
       if (!session.mounted && quota?.error === 'not-ready') requestQuotaRetry();
       session.mounted = true;
+      session.hidden = view.hidden === true;
       const current = JSON.stringify(view.settings);
       if (current !== session.settings) {
         if (session.settings !== undefined || !data.settings) data.settings = view.settings;
@@ -262,7 +291,12 @@ async function monitor() {
       }
       if (view.retry) requestQuotaRetry();
       const statsOpen = view.statsOpen === true;
-      const local = sessionStore.snapshot(view.conversationId, Date.now(), statsOpen);
+      const now = Date.now();
+      const local = sessionStore.snapshot(view.conversationId, now, false);
+      const usage = archive.view(sessionStore,now);
+      // Preserve tokens without a timestamp in the all-time count only.
+      const all = local.totals.all == null ? usage.totals.all :
+        (usage.totals.all ?? 0) + Math.max(0, local.totals.all - usage.timed);
       const model = view.model ?? local.session?.model ?? null;
       const selected = selectQuotaGroup(quota?.groups ?? [], model);
       const activePool = typeof selected === 'string' ? selected : selected?.id ?? null;
@@ -272,17 +306,20 @@ async function monitor() {
         quota: { ...(quota ?? { groups: [], readAt: null, stale: false }), nextAt: nextQuotaAt, refreshing: retryScheduled || Boolean(quotaTask) },
         retryAcknowledged: Boolean(view.retry),
         activity,
-        session: local.session,
-        totals: local.totals,
+        // The renderer advances the live average on its own clock. Sending a
+        // different float every poll would invalidate the whole overview.
+        session: local.session?.speedRunning && local.session.turnStartedAt != null
+          ? {...local.session,turnOutputSpeed:null} : local.session,
+        totals: {...usage.totals, all, archiveError:archive.error || Boolean(data.quotaArchiveError || retrySaveAt)},
         model,
         activePool,
       };
       let statsSignature;
       if (statsOpen) {
-        statsSignature = JSON.stringify([local.stats, local.history]);
+        statsSignature = usage.key;
         if (view.needsStats || session.statsSignature !== statsSignature) {
-          snapshot.stats = local.stats;
-          snapshot.history = local.history;
+          snapshot.stats = usage.stats;
+          snapshot.history = usage.history;
         }
         const sameAccount = session.statsSignature !== undefined && (quota?.accountEpoch ?? null) === view.historyEpoch;
         const patch = quotaPatch(quotaHistory, view.historySince, sameAccount);
@@ -321,6 +358,7 @@ async function monitor() {
       if (cycleStarted < lastCycleAt) {
         nextQuotaAt = nextActivityAt = nextUpdateAt = nextLogScanAt = retrySaveAt = 0;
         quotaStartedAt = cycleStarted;
+        lastScanStarted = fastUntil = 0;
       }
       lastCycleAt = cycleStarted;
       viewChanged = false;
@@ -331,37 +369,46 @@ async function monitor() {
         });
       }
       if (!activityTask && Date.now() >= nextActivityAt) {
-        activityTask = refreshActivity().finally(() => { activityTask = null; });
+        activityTask = refreshActivity().finally(() => { activityTask = null; requestViewRefresh(); });
       }
       if (data.settings?.autoUpdate === false) nextUpdateAt = 0;
       else if (canUpdate && !updateTask && Date.now() >= nextUpdateAt) {
-        updateTask = refreshUpdate().finally(() => { updateTask = null; });
+        updateTask = refreshUpdate().finally(() => { updateTask = null; requestViewRefresh(); });
       }
       // Keep navigation and quota updates responsive while a large log is read.
       // The store publishes its new view atomically at the end of the scan.
       if (!logTask && Date.now() >= nextLogScanAt) {
-        logTask = sessionStore.refresh().then(changed => {
+        lastScanStarted = Date.now();
+        logTask = sessionStore.refresh().then(async changed => {
           if (changed) requestViewRefresh();
+          archive.view(sessionStore);
+          const previousError = archive.error;
+          await archive.flush();
+          if (archive.error !== previousError) requestViewRefresh();
         }).catch(error => {
           console.error('Could not refresh session logs, retrying:', error.code);
         }).finally(() => {
           logTask = null;
-          nextLogScanAt = Date.now() + 3500;
+          nextLogScanAt = Date.now() + cadence().scan;
+          // A scan can complete after the main loop has gone to sleep.
+          if (sessionStore.hasRunning) requestViewRefresh();
         });
       }
       const ports = hubPorts;
       const targets = ports.length ? await listPages(debugPort, ports).catch(() => null) : null;
       if (targets && ports === hubPorts) {
-        const results = await Promise.all(targets.map(cyclePage));
+        const ids = new Set(targets.map(target => target.id));
+        windows.retain(ids);
+        for (const target of targets) windows.schedule(target);
         for (const [id, socket] of sessions) {
           if (ports !== hubPorts) break;
-          if (targets.some(target => target.id === id)) continue;
-          await socket.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {});
-          socket.close();
-          if (sessions.get(id) === socket) sessions.delete(id);
+          if (ids.has(id)) continue;
+          sessions.delete(id);
+          results.delete(id);
+          socket.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {}).finally(() => socket.close());
         }
-        const mounted = results.filter(result => result.mounted).length;
-        const matched = results.filter(result => result.matched).length;
+        const mounted = [...results.values()].filter(result => result.mounted).length;
+        const matched = [...results.values()].filter(result => result.matched).length;
         const counts = `windows=${mounted} sessions=${matched} quotaGroups=${quota?.groups.length ?? 0}`;
         if (counts !== lastCounts) console.log(counts);
         lastCounts = counts;
@@ -372,7 +419,12 @@ async function monitor() {
       await save();
       if (!viewChanged) {
         await new Promise(resolve => {
-          const delay = quotaTask ? 1500 : Math.min(1500, Math.max(0, nextQuotaAt - Date.now()));
+          const delay = nextDelay(Date.now(), cadence(), [
+            quotaTask ? null : nextQuotaAt, logTask ? null : nextLogScanAt,
+            activityTask ? null : nextActivityAt,
+            canUpdate && data.settings?.autoUpdate !== false && !updateTask ? nextUpdateAt : null,
+            retrySaveAt || null,
+          ]);
           const timer = setTimeout(resolve, delay);
           wakeOnViewChange = () => { clearTimeout(timer); resolve(); };
         });
@@ -384,14 +436,16 @@ async function monitor() {
     }
   } finally {
     updateAbort.abort();
-    await quotaTask;
-    for (const session of sessions.values()) {
+    await Promise.all([windows.stop(),quotaTask]);
+    await Promise.all([...sessions.values()].map(async session => {
       await session.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {});
       session.close();
-    }
+    }));
     await Promise.all([logTask, activityTask, updateTask]);
+    await archive.flush(Date.now(),true);
     await save(true);
   }
+  if (!stopped && args.has('--detached')) await recoverAfterExit(lastCycleAt);
 }
 
 try {

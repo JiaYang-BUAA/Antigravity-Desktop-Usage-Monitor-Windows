@@ -144,9 +144,16 @@ try {
     $payloadPath = Join-Path $stage 'payload'
     Expand-VerifiedPackage $archivePath $payloadPath $version
     Set-Content -LiteralPath (Join-Path $payloadPath '.update-ready') -Value $version -Encoding ascii
-    try { [IO.Directory]::Move($payloadPath, $destination) }
+    $created = $false
+    try { [IO.Directory]::Move($payloadPath, $destination); $created = $true }
     catch [IO.IOException] {
         if (!(Test-ReadyUpdate $destination $version)) { throw }
+    }
+    if ($created -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'maintain-versions.ps1'))) {
+        try {
+            . (Join-Path $PSScriptRoot 'maintain-versions.ps1')
+            Write-MonitorInstallReceipt -Directory $destination
+        } catch { Write-Verbose 'Install receipt unavailable. This version will be protected.' }
     }
     $ready
 } finally {

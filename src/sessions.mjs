@@ -1,9 +1,9 @@
-import { createReadStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { readOutputSpeed } from "./output-speed.mjs";
+import { StringDecoder } from "node:string_decoder";
+import { readTurnTimes } from "./output-speed.mjs";
 
 const DEFAULT_ROOT = join(homedir(), ".gemini", "antigravity", "brain");
 const FULL_LOG = "transcript_full.jsonl";
@@ -137,14 +137,77 @@ function sessionView(record, summary) {
   return { ...record.view.session };
 }
 
+function latestTurn(steps) {
+  const start = steps.findLastIndex(step => step.type === "USER_INPUT");
+  const user = steps[start];
+  const events = steps.slice(start + 1);
+  const first = events.find(step => step.type === "PLANNER_RESPONSE");
+  const last = events.findLast(step => step.type === "PLANNER_RESPONSE" && step.done);
+  const end = steps.at(-1);
+  const contiguous = user && end.index - user.index === events.length;
+  let output = null;
+  if (contiguous && user.done) {
+    for (const step of events) {
+      if (!step.done || (step.type !== "PLANNER_RESPONSE" && step.type !== "CHECKPOINT")) continue;
+      if (step.output === null || !Number.isSafeInteger((output ?? 0) + step.output)) {
+        output = null;
+        break;
+      }
+      output = (output ?? 0) + step.output;
+    }
+  }
+  return { user, first: contiguous ? first : null, last, end, output };
+}
+
+function timingView(record, summary, directory, id, now) {
+  const { user, first, last, end, output } = record.turn;
+  const active = Boolean(summary && (summary.status !== IDLE || summary.not_fully_idle));
+  const latestInput = summary?.last_user_input_step_index ?? -1;
+  const waiting = (user && !user.done) || latestInput > (user?.index ?? -1)
+    || (active && latestInput < 0 && (summary.step_count > end.index + 1 || end.finalReply));
+  const values = {
+    lastOutputSpeed: null, outputSpeedEstimated: false, turnOutputSpeed: null,
+    firstTokenLatencyMs: null, firstTokenEstimated: false, speedRunning: active,
+    turnOutputTokens: null, turnStartedAt: null,
+  };
+  // A newer user prompt can reach the summary before the JSONL mirror.
+  // Never carry a previous turn's speed into the queued/new request.
+  if (waiting || record.truncated || (!first && !last)) return values;
+  if ((!record.timing || record.timing.retry) && (!record.retryAt || now >= record.retryAt || record.retryAt > now + 5000)) {
+    record.timing = readTurnTimes(directory, id, record.turn);
+    record.retryAt = now + 5000;
+  }
+  const timing = record.timing;
+  values.lastOutputSpeed = timing?.speed ?? null;
+  values.outputSpeedEstimated = values.lastOutputSpeed !== null && timing.estimated;
+  const started = timing?.started ?? user?.at;
+  if (!Number.isFinite(started) || started > now) return values;
+  if (timing?.visible != null && timing.visible >= started && timing.visible <= now) {
+    values.firstTokenLatencyMs = Math.round(timing.visible - started);
+    values.firstTokenEstimated = true;
+  }
+  // A completed response freezes at generation end; a running average
+  // includes thinking and tool time but only output already reported.
+  const finished = end.finalReply ? end.completedAt ?? timing?.finished : end.type === "ERROR_MESSAGE" && end.done
+    ? end.completedAt ?? end.at : null;
+  if (!active && finished == null) return values;
+  const elapsed = (active ? now : finished) - started;
+  if (output > 0 && elapsed > 0) {
+    values.turnOutputTokens = output;
+    values.turnStartedAt = started;
+    if (elapsed >= 1000) values.turnOutputSpeed = output * 1000 / elapsed;
+  }
+  return values;
+}
+
 async function findTranscript(dir) {
   let empty = null;
   for (const name of [FULL_LOG, COMPACT_LOG]) {
     const file = join(dir, ".system_generated", "logs", name);
     try {
-      const info = await stat(file);
+      const info = await stat(file, { bigint: true });
       if (!info.isFile()) continue;
-      const source = { file, signature: signature(info) };
+      const source = { file, size: Number(info.size), signature: signature(info) };
       if (info.size) return source;
       empty ??= source;
     } catch (error) {
@@ -155,33 +218,105 @@ async function findTranscript(dir) {
 }
 
 function signature(info) {
-  return [info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":");
 }
 
-async function readTranscript(source) {
-  const stream = createReadStream(source.file, { encoding: "utf8" });
-  const input = createInterface({ input: stream, crlfDelay: Infinity });
+// A growing file can also be a rewrite of a previous step. Verify all
+// committed bytes, without decoding or parsing that prefix again.
+async function readTranscript(source, previous) {
+  const handle = await open(source.file, "r");
+  try {
+    const block = Buffer.allocUnsafe(Math.min(256 * 1024, source.size));
+    const cursor = previous?.file === source.file && source.size > previous.size ? previous.cursor : null;
+    let hash = createHash("sha256");
+    let offset = 0;
+    if (cursor) {
+      while (offset < cursor.offset) {
+        const length = Math.min(block.length, cursor.offset - offset);
+        const { bytesRead } = await handle.read(block, 0, length, offset);
+        if (!bytesRead) return null;
+        hash.update(block.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      if (hash.copy().digest("hex") !== cursor.digest) {
+        hash = createHash("sha256");
+        offset = 0;
+      }
+    }
+    const parsed = await parseSuffix(handle, source, block, hash, offset, offset ? previous : null);
+    if (!parsed || signature(await stat(source.file, { bigint: true })) !== source.signature) return null;
+    return parsed;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function parseSuffix(handle, source, block, hash, offset, previous) {
   const byIndex = new Map();
-  let truncated = false;
-  for await (const line of input) {
-    if (line.trim().length === 0) continue;
+  if (previous) for (const step of previous.steps) byIndex.set(step.index, step);
+  let truncated = previous?.cursor.truncated ?? false;
+  function parseLine(line) {
+    if (!line.trim()) return;
     try {
       const step = normalizeStep(JSON.parse(line.replace(/^\uFEFF/, "")));
-      if (step) byIndex.set(step.index, step);
-      else truncated = true;
-    } catch {
-      truncated = true;
-    }
+      if (step) {
+        byIndex.set(step.index, step);
+        return true;
+      }
+    } catch { /* A writer can leave a torn final line between scans. */ }
+    truncated = true;
   }
-  if (signature(await stat(source.file)) !== source.signature) return null;
+  const decoder = new StringDecoder("utf8");
+  let pending = "";
+  let cursor = previous?.cursor ?? null;
+  while (offset < source.size) {
+    const length = Math.min(block.length, source.size - offset);
+    const { bytesRead } = await handle.read(block, 0, length, offset);
+    if (!bytesRead) return null;
+    const bytes = block.subarray(0, bytesRead);
+    const boundary = bytes.lastIndexOf(10) + 1;
+    if (boundary) {
+      const complete = bytes.subarray(0, boundary);
+      hash.update(complete);
+      const text = pending + decoder.write(complete);
+      for (const line of text.split(/\r\n?|\n/)) parseLine(line);
+      pending = "";
+      cursor = { offset: offset + boundary, digest: hash.copy().digest("hex"), truncated };
+    }
+    const tail = bytes.subarray(boundary);
+    hash.update(tail);
+    pending += decoder.write(tail);
+    offset += bytesRead;
+  }
+  // An incomplete row (even a split UTF-8 character) is reread from its
+  // starting byte next time. Keep no raw conversation text in the cache.
+  // A valid final row without a delimiter is visible, but not reusable.
+  for (const line of (pending + decoder.end()).split(/\r\n?|\n/)) {
+    if (parseLine(line)) cursor = null;
+  }
   const steps = [...byIndex.values()].sort((a, b) => a.index - b.index);
-  const lastPlanner = steps.findLast(step => step.type === "PLANNER_RESPONSE" && step.done);
-  return { ...source, steps, truncated, lastPlanner };
+  return { ...source, steps, truncated, cursor, turn: latestTurn(steps) };
 }
 
-async function readSummaries(path) {
+async function summarySignature(path) {
+  const [main, wal] = await Promise.all([
+    stat(path, { bigint: true }),
+    stat(path + "-wal", { bigint: true }).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    }),
+  ]);
+  // An open WAL can be reused in place without an immediate mtime update
+  // on Windows. Always read through SQLite when it contains frames.
+  if (wal?.size) return null;
+  return [main.dev, main.ino, main.size, main.mtimeNs, main.ctimeNs,
+    wal?.ino, wal?.mtimeNs, wal?.ctimeNs].join(":");
+}
+
+async function readSummaries(path, cache) {
   try {
-    await stat(path);
+    const signature = await summarySignature(path);
+    if (signature && cache?.signature === signature && performance.now() < cache.until) return cache;
     databaseModule ??= import("node:sqlite");
     const { DatabaseSync } = await databaseModule;
     const db = new DatabaseSync(path, { readOnly: true });
@@ -189,7 +324,11 @@ async function readSummaries(path) {
       const rows = db.prepare(
         "SELECT conversation_id, title, step_count, status, not_fully_idle, parent_conversation_id, last_user_input_step_index FROM conversation_summaries",
       ).all();
-      return new Map(rows.map(row => [row.conversation_id, row]));
+      const summaries = new Map(rows.map(row => [row.conversation_id, row]));
+      const idle = rows.every(row => row.status === IDLE && row.not_fully_idle === 0);
+      // Never retain the sqlite connection or rely indefinitely on a file
+      // timestamp. Active tasks bypass the cache to pick up status changes.
+      return { summaries, idle, signature: idle ? signature : null, until: performance.now() + 15_000 };
     } finally {
       db.close();
     }
@@ -293,9 +432,11 @@ function accumulate(dayTotals, hourTotals, byId, summaries, timeZone) {
 export class SessionStore {
   #root;
   #summaries = new Map();
+  #summaryCache;
   #byId = new Map();
   #dayTotals = new Map();
-  #hourTotals = new Map();
+  #hours = Object.freeze([]);
+  #revision = 0;
   #all = null;
   #timeZone;
   #refreshing;
@@ -315,12 +456,15 @@ export class SessionStore {
     const summariesPath = join(dirname(this.#root), "conversation_summaries.db");
     const [foundDirectories, summaries] = await Promise.allSettled([
       readdir(this.#root, { withFileTypes: true }),
-      readSummaries(summariesPath),
+      readSummaries(summariesPath, this.#summaryCache),
     ]);
     const found = foundDirectories.status === "fulfilled";
-    if (!found && foundDirectories.reason.code !== "ENOENT") return;
-    const nextSummaries = summaries.status === "fulfilled" && summaries.value !== null
-      ? summaries.value : this.#summaries;
+    if (!found && foundDirectories.reason.code !== "ENOENT") {
+      this.#summaryCache = null;
+      return;
+    }
+    this.#summaryCache = summaries.status === "fulfilled" ? summaries.value : null;
+    const nextSummaries = this.#summaryCache?.summaries ?? this.#summaries;
     const directories = found ? foundDirectories.value.filter(entry => entry.isDirectory()) : [];
     const current = new Map();
     // Limit concurrent reads so a first run against a large profile does not exhaust open handles.
@@ -333,7 +477,7 @@ export class SessionStore {
           const source = await findTranscript(join(this.#root, id));
           if (!source) return;
           const unchanged = previous?.file === source.file && previous.signature === source.signature && !previous.retryRead;
-          let record = unchanged ? previous : await readTranscript(source) ?? previous;
+          let record = unchanged ? previous : await readTranscript(source, previous) ?? previous;
           // A writer may briefly expose an empty file or a torn line during a rewrite.
           // Keep the last snapshot for one scan only, then honor a persistent truncation.
           if (record && previous && !previous.retryRead && record.steps.length < previous.steps.length
@@ -363,9 +507,18 @@ export class SessionStore {
     this.#summaries = nextSummaries;
     this.#byId = current;
     this.#dayTotals = dayTotals;
-    this.#hourTotals = hourTotals;
+    this.#hours = Object.freeze([...hourTotals].sort(([a], [b]) => a - b)
+      .map(([time, bucket]) => Object.freeze({ time, ...bucket })));
+    this.#revision++;
     return true;
   }
+
+  get revision() { return this.#revision; }
+
+  // A missing or unreadable summary database must not trigger idle backoff.
+  get hasRunning() { return this.#summaryCache?.idle !== true; }
+
+  allHours() { return this.#hours; }
 
   resolveTitle(title) {
     const wanted = cleanTitle(title);
@@ -382,16 +535,8 @@ export class SessionStore {
     const days = [...this.#dayTotals].filter(([day]) => day >= startOfWeek && day <= today);
     const session = sessionView(record, summary);
     if (session) {
-      const step = record.lastPlanner;
-      // Each record is replaced when its transcript changes. Retry missing or delayed
-      // SQLite metadata while the conversation is visible without polling the whole DB.
-      if (step?.output > 0 && step.at !== null && record.speed == null &&
-        (!record.retrySpeedAt || now >= record.retrySpeedAt || record.retrySpeedAt > now + 5000)) {
-        const directory = join(dirname(this.#root), "conversations");
-        record.speed = readOutputSpeed(directory, conversationId, step);
-        record.retrySpeedAt = now + 5000;
-      }
-      session.lastOutputSpeed = record.speed ?? null;
+      const directory = join(dirname(this.#root), "conversations");
+      Object.assign(session, timingView(record, summary, directory, conversationId, now));
     }
     const snapshot = {
       session,
@@ -404,13 +549,9 @@ export class SessionStore {
     if (includeHistory) {
       const startOfHistory = localMidnight(now, 29);
       const currentHour = localHour(now);
-      const hours = [...this.#hourTotals]
-        .filter(([time]) => time >= startOfHistory && time <= currentHour)
-        .sort(([a], [b]) => a - b);
-      snapshot.history = hours.filter(([, bucket]) => bucket.total !== null)
-        .map(([time, { total }]) => ({ time, total }));
-      snapshot.stats = hours.filter(([time]) => time >= startOfWeek)
-        .map(([time, bucket]) => ({ time, ...bucket }));
+      const hours = this.#hours.filter(({ time }) => time >= startOfHistory && time <= currentHour);
+      snapshot.history = hours.filter(({ total }) => total !== null).map(({ time, total }) => ({ time, total }));
+      snapshot.stats = hours.filter(({ time }) => time >= startOfWeek);
     }
     return snapshot;
   }

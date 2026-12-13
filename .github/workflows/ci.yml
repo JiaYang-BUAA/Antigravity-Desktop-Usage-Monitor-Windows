@@ -17,7 +17,9 @@ jobs:
         run: node --test
       - name: Verify automatic update staging
         shell: pwsh
-        run: .\tests\update.test.ps1
+        run: |
+          .\tests\update.test.ps1
+          .\tests\maintain-versions.test.ps1
       - name: Verify the Windows ZIP installer
         shell: pwsh
         run: |

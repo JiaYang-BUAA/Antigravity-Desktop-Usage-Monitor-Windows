@@ -87,7 +87,7 @@ function Test-AppRestart {
         ExecutablePath=$script:appPath; ProcessId=888; CreationDate=$since.AddSeconds(12)
         CommandLine='"C:\Fixture\Antigravity.exe" --updated'
     }
-    $fixture = @{ current=$candidate; idle=$true; exits=$true; requests=0 }
+    $fixture = @{ current=$candidate; idle=$true; exits=$true; requests=0; prompts=0; action='continue' }
     $process = [pscustomobject]@{ Id=888; HasExited=$false }
     $process | Add-Member ScriptMethod WaitForExit { param($timeout)
         if ($fixture.exits) { $fixture.current=$null }
@@ -97,6 +97,15 @@ function Test-AppRestart {
     function Get-Process { param($Name) $true }
     function Get-Item { param($LiteralPath) @{VersionInfo=@{FileVersion='2.40.0'}} }
     function Request-IdleAppExit { param($Process) $fixture.requests++; return $fixture.idle }
+    function Test-LocalAgentIdle { return $fixture.idle }
+    function Confirm-UpdateRecovery {
+        $fixture.prompts++
+        if ($fixture.action -eq 'cancel') { return $false }
+        if ($fixture.action -eq 'changed') { $fixture.current=$null }
+        if ($fixture.action -eq 'busy') { $fixture.idle=$false }
+        if ($fixture.action -eq 'failed') { throw 'No dialog' }
+        return $true
+    }
 
     Assert-Equal (Wait-UpdateRestart '2.39.0' $since 0).ProcessId 888 'Fresh updated app'
     Assert-Equal (Test-UpdateRestart $candidate $since '2.40.0') $false 'No version transition'
@@ -118,7 +127,20 @@ function Test-AppRestart {
     $fixture.current=$candidate
     $fixture.idle=$false
     Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'busy-or-unavailable' 'Do not interrupt work'
+    Assert-Equal $fixture.prompts 0 'No dialog for an unsafe or busy app'
     $fixture.idle=$true
+    $fixture.action='cancel'
+    Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'cancelled' 'Cancel restart'
+    $fixture.action='failed'
+    Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'recovery-unavailable' 'Dialog failure must not close app'
+    $fixture.action='changed'
+    Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'changed' 'App changed during dialog'
+    Assert-Equal $fixture.requests 0 'Cancel or stale candidate must not request quit'
+    $fixture.current=$candidate
+    $fixture.action='busy'
+    Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'busy-or-unavailable' 'Busy during dialog'
+    $fixture.idle=$true
+    $fixture.action='continue'
     $fixture.exits=$false
     Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'quit-timeout' 'No forced exit'
     $fixture.exits=$true
@@ -147,6 +169,8 @@ function Test-MonitorHandoff([string]$Directory) {
         $recovery=Join-Path $scripts 'recover-update.ps1'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../scripts/recover-update.ps1') -Destination $recovery
         Add-Content -LiteralPath $recovery -Value 'function Request-IdleAppExit { $flow.quit++; return $true }'
+        Add-Content -LiteralPath $recovery -Value 'function Test-LocalAgentIdle { return $true }'
+        Add-Content -LiteralPath $recovery -Value 'function Confirm-UpdateRecovery { return $true }'
         $flow=@{pid=901; quit=0; starts=0; version='2.39.0'; epoch=[datetime]::Now.AddSeconds(-18)}
         function Get-Item { param($LiteralPath) @{VersionInfo=@{FileVersion=$flow.version}} }
         function Get-CimInstance {
@@ -181,6 +205,15 @@ function Test-MonitorHandoff([string]$Directory) {
         Assert-Equal ($sessions -join ',') '--port=28469 --app-pid=901,--port=28470 --app-pid=903' 'Fresh ports after update'
         Assert-Equal $flow.starts 1 'Relaunched once'
         Assert-Equal $flow.quit 1 'Requested normal exit once'
+        # The detached worker calls the launcher only after desktop exit.
+        $flow.pid=902
+        $flow.quit=0
+        $flow.starts=0
+        $since=([datetimeoffset]$flow.epoch).ToUnixTimeMilliseconds()
+        $resumed=@(& $entry -AntigravityExe $dummy -Console -PreviousVersion '2.39.0' -LastSeenMs $since)
+        Assert-Equal ($resumed -join ',') '--port=28470 --app-pid=903' 'Worker handoff uses the new port'
+        Assert-Equal $flow.starts 1 'Worker handoff restarts once'
+        Assert-Equal $flow.quit 1 'Worker handoff asks for normal quit once'
         Write-Output 'Mock update and launcher handoff passed.'
     } finally {
         $env:LOCALAPPDATA=$oldLocal
@@ -203,6 +236,10 @@ function Test-LaunchActivation([string]$Directory) {
         Set-Content -LiteralPath (Join-Path $profile 'DevToolsActivePort') -Value '28469'
 
         function Get-CimInstance([string]$Filter) {
+            if ($Filter -eq "Name='node.exe'") {
+                return CimCmdlets\Get-CimInstance Win32_Process -Filter $Filter -Property CommandLine,ProcessId |
+                    Where-Object { $_.CommandLine -like "*$Directory*" }
+            }
             [pscustomobject]@{
                 ProcessId = 801
                 ExecutablePath = $fakeApp
@@ -239,6 +276,27 @@ function Test-LaunchActivation([string]$Directory) {
         Assert-Equal (& $entry -AntigravityExe $fakeApp -Console) '0.1.10' 'Disabling updates keeps the active version'
         Set-Content -LiteralPath $stateFile -Value '{"settings":{"autoUpdate":true}}'
         Assert-Equal (& $entry -AntigravityExe $fakeApp -Console) '0.1.11' 'Re-enabled updates activate the staged version'
+        # Real detached startup against a temporary worker. It neither opens
+        # an app nor connects to a port. A second launch sees the existing PID.
+        $stub = Join-Path $root '0.1.11/src/monitor.mjs'
+        Set-Content -LiteralPath $stub -Value @'
+import {existsSync, writeFileSync} from 'node:fs';
+if (!process.argv.includes('--detached')) throw new Error('Duplicate startup');
+writeFileSync(new URL('./pid', import.meta.url),String(process.pid));
+const timer=setInterval(()=>{if(existsSync(new URL('./stop',import.meta.url)))clearInterval(timer)},50);
+setTimeout(()=>process.exit(),9000).unref();
+'@
+        try {
+            & $entry -AntigravityExe $fakeApp
+            $workerId = [int](Get-Content -LiteralPath (Join-Path $root '0.1.11/src/pid') -Raw)
+            $started = Get-Process -Id $workerId -ErrorAction Stop
+            Assert-Equal $started.HasExited $false 'Hidden worker survived launcher exit'
+            & $entry -AntigravityExe $fakeApp -Console
+            Assert-Equal $started.HasExited $false 'Duplicate startup reuses worker'
+        } finally {
+            Set-Content -LiteralPath (Join-Path $root '0.1.11/src/stop') -Value '1'
+            if ($started) { [void]$started.WaitForExit(10000) }
+        }
     } finally {
         $env:LOCALAPPDATA = $previousLocal
         $env:APPDATA = $previousRoaming

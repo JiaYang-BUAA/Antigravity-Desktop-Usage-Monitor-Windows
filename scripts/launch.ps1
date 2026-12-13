@@ -1,6 +1,9 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param([string]$AntigravityExe, [switch]$Console)
+param(
+    [string]$AntigravityExe, [switch]$Console,
+    [string]$PreviousVersion, [long]$LastSeenMs
+)
 
 $ErrorActionPreference = 'Stop'
 $state = Join-Path $env:LOCALAPPDATA 'AntigravityUsageMonitor'
@@ -105,10 +108,64 @@ function Get-VerifiedDebugPort([int]$OwnerId) {
     return $candidatePort
 }
 
+function Test-MonitorRunning([int]$OwnerId, [int]$DebugPort) {
+    # The launcher mutex covers startup. Once it is released the detached
+    # worker can be identified by its exact desktop PID and verified port.
+    $pattern = '\\src\\monitor\.mjs"?\s+--port=' + $DebugPort + '\s+--app-pid=' + $OwnerId + '(?:\s|$)'
+    foreach ($worker in Get-CimInstance Win32_Process -Filter "Name='node.exe'" -Property CommandLine,ProcessId) {
+        if ($worker.CommandLine -match $pattern) { return $true }
+        # On a quick manual relaunch let the previous owner finish saving
+        # before a replacement opens the same history and log files.
+        if ($worker.CommandLine -match '\\AntigravityUsageMonitor\\[\d.]+\\.*?monitor\.mjs"?\s+--port=\d+\s+--app-pid=(\d+)\s+--detached\s*$') {
+            $previous = Get-Process -Id $worker.ProcessId -ErrorAction SilentlyContinue
+            if (!$previous) { continue }
+            if ((Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue) -or !$previous.WaitForExit(25000)) {
+                throw '上一监视器仍在运行，请稍后重试。'
+            }
+        }
+    }
+    return $false
+}
+
+function Invoke-InstalledMaintenance($Worker, [string]$LogFile) {
+    $directory = Split-Path -Parent $PSScriptRoot
+    $current = Split-Path -Leaf $directory
+    $base = Join-Path $env:LOCALAPPDATA 'Programs\AntigravityUsageMonitor'
+    $receipts = Join-Path $state 'receipts'
+    if ((Split-Path -Parent $directory) -ne $base -or
+        !(Test-Path -LiteralPath (Join-Path $receipts "$current.json"))) { return }
+    $older = @(Get-ChildItem -LiteralPath $base -Directory | Where-Object {
+        $_.Name -match '^\d+\.\d+\.\d+$' -and [version]$_.Name -lt [version]$current -and
+        (Test-Path -LiteralPath (Join-Path $receipts "$($_.Name).json"))
+    } | Sort-Object { [version]$_.Name } -Descending)
+    if ($older.Count -lt 2) { return }
+    # Keep the newest managed predecessor. Never adopt pre-receipt installs.
+    for ($attempt=0; $attempt -lt 12; $attempt++) {
+        if ($Worker.HasExited) { return }
+        if (Get-Content -LiteralPath $LogFile -Tail 8 | Where-Object { $_ -match '^windows=[1-9]' }) {
+            . (Join-Path $PSScriptRoot 'maintain-versions.ps1')
+            $null = Invoke-MonitorMaintenance -CurrentVersion $current -RollbackVersion $older[0].Name `
+                -Versions @($older.Name | Select-Object -Skip 1) -Apply -Compress
+            return
+        }
+        Start-Sleep -Milliseconds 400
+    }
+}
+
 try {
+    $appPath = Resolve-Antigravity
+    $recovering = [bool]$PreviousVersion
+    if ($recovering) {
+        if ($LastSeenMs -le 0 -or [Math]::Abs([datetimeoffset]::UtcNow.ToUnixTimeMilliseconds() - $LastSeenMs) -gt 120000) { return }
+        $since = [datetimeoffset]::FromUnixTimeMilliseconds($LastSeenMs).LocalDateTime.AddSeconds(-2)
+        . (Join-Path $PSScriptRoot 'recover-update.ps1')
+        $candidate = Wait-UpdateRestart $PreviousVersion $since
+        if (!$candidate) { return }
+    }
     try { $ownsMutex = $mutex.WaitOne(0) }
     catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
     if (!$ownsMutex) {
+        if ($recovering) { return }
         Start-Process -FilePath (Resolve-Antigravity)
         return
     }
@@ -116,7 +173,15 @@ try {
     $node = (Get-Command node.exe -ErrorAction Stop).Source
     $version = & $node -p 'process.versions.node'
     if ([version]$version -lt [version]'22.13.0') { throw '需要 Node.js 22.13 或更高版本。' }
-    $appPath = Resolve-Antigravity
+    if ($recovering) {
+        $replacement = Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
+        if (!$replacement -or $replacement.Path -ne $appPath) { return }
+        if ($candidate.CommandLine -notmatch '(?:^|\s)--remote-debugging-port=0(?:\s|$)') {
+            $result = Invoke-UpdateRecovery $candidate $replacement $since $PreviousVersion
+            Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) $result" -ErrorAction SilentlyContinue
+            if ($result -ne 'restart') { return }
+        }
+    }
     while ($true) {
         $main = Get-AntigravityMainProcess
         if ($main.Count -gt 1) { throw '检测到多个 Antigravity 主进程。请从托盘正常退出后再启动监视栏。' }
@@ -141,6 +206,10 @@ try {
             Start-Sleep -Milliseconds 700
         } while ([datetime]::UtcNow -lt $deadline)
         if (!$port) { throw '未找到当前 Antigravity 主进程持有的本机调试端口。' }
+        if (Test-MonitorRunning $appId $port) {
+            if (!$recovering -and !$Console) { Start-Process -FilePath $appPath }
+            return
+        }
 
         # Keep a handle to the actual process. The PID may be reused during an update.
         $observed = Get-Process -Id $appId -ErrorAction SilentlyContinue
@@ -153,18 +222,30 @@ try {
         $log = Join-Path $state 'monitor.log'
         $previousNoProxy = $env:NO_PROXY
         $previousUpdaterShell = $env:ANTIGRAVITY_MONITOR_PWSH
+        $oldApp = $env:ANTIGRAVITY_MONITOR_APP
+        $oldVersion = $env:ANTIGRAVITY_MONITOR_VERSION
         try {
             $env:NO_PROXY = (@('127.0.0.1', $previousNoProxy) | Where-Object { $_ }) -join ','
             $env:ANTIGRAVITY_MONITOR_PWSH = [Environment]::ProcessPath
             if ($Console) {
                 & $node --no-warnings $entry "--port=$port" "--app-pid=$appId"
             } else {
-                & $node --no-warnings $entry "--port=$port" "--app-pid=$appId" *> $log
+                $env:ANTIGRAVITY_MONITOR_APP = $appPath
+                $env:ANTIGRAVITY_MONITOR_VERSION = $appVersion
+                $arguments = @('--no-warnings', ('"' + $entry + '"'), "--port=$port", "--app-pid=$appId", '--detached')
+                $worker = Start-Process -FilePath $node -ArgumentList $arguments -WindowStyle Hidden -PassThru `
+                    -RedirectStandardOutput $log -RedirectStandardError (Join-Path $state 'monitor-error.log')
+                if ($worker.WaitForExit(800)) { throw '监视器启动失败，请查看 monitor-error.log。' }
+                try { Invoke-InstalledMaintenance $worker $log }
+                catch { Write-Verbose 'Skipping optional monitor maintenance.' }
+                return
             }
             if ($LASTEXITCODE) { throw "监视器已退出。诊断记录位于 $log" }
         } finally {
             $env:NO_PROXY = $previousNoProxy
             $env:ANTIGRAVITY_MONITOR_PWSH = $previousUpdaterShell
+            $env:ANTIGRAVITY_MONITOR_APP = $oldApp
+            $env:ANTIGRAVITY_MONITOR_VERSION = $oldVersion
         }
 
         if (!$observed -or !$observed.HasExited -or !$appVersion) { break }
@@ -188,6 +269,10 @@ try {
     }
 }
 catch {
+    if ($recovering) {
+        Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) recovery-failed" -ErrorAction SilentlyContinue
+        exit 1
+    }
     if ($Console) { Write-Error $_; exit 1 }
     $notice = New-Object -ComObject WScript.Shell
     [void]$notice.Popup($_.Exception.Message, 0, 'Antigravity Usage Monitor', 48)

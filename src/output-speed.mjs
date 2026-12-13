@@ -42,15 +42,16 @@ function timestampMs(bytes) {
   return seconds * 1000 + nanos / 1e6;
 }
 
-export function readOutputSpeed(directory, id, step) {
-  let db;
+// Metadata times are sub-second. The mirror alone only reports created_at
+// to the second, so its timestamps cannot measure a short generation.
+function stepTimes(query, id, step) {
+  if (!step || step.at === null) return null;
   try {
-    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
-    db = new DatabaseSync(join(directory, id + ".db"), { readOnly: true });
-    const row = db.prepare("SELECT metadata FROM steps WHERE idx = ? AND length(metadata) <= 4194304").get(step.index);
+    const row = query.get(step.index);
     if (!row) return null;
-    // Step metadata: 1 createdAt, 7 finishedGeneratingAt, 9 modelUsage, 20 source step.
-    const metadata = fields(row.metadata, [1, 7, 9, 20]);
+    // CortexStepMetadata: 1 createdAt, 6 viewableAt, 7 finishedGeneratingAt,
+    // 9 modelUsage, 20 source step. Never read the conversation payload.
+    const metadata = fields(row.metadata, [1, 6, 7, 9, 20]);
     const source = metadata.get(20);
     if (source) {
       const origin = fields(source, [2, 4]);
@@ -58,13 +59,54 @@ export function readOutputSpeed(directory, id, step) {
       if (cascade?.length && Buffer.from(cascade).toString("utf8").toLowerCase() !== id.toLowerCase()) return null;
       if (origin.has(2) && origin.get(2) !== step.index) return null;
     }
-    const output = fields(metadata.get(9), [3]).get(3);
     const started = timestampMs(metadata.get(1));
-    const elapsed = timestampMs(metadata.get(7)) - started;
-    // The JSONL mirror reports creation time to the second. Match both time and token count.
-    if (output !== step.output || Math.floor(started / 1000) !== Math.floor(step.at / 1000) ||
-        !(elapsed > 0)) return null;
-    return output * 1000 / elapsed;
+    if (Math.floor(started / 1000) !== Math.floor(step.at / 1000)) return null;
+    if (step.type === "USER_INPUT") return { started };
+    const visible = metadata.has(6) ? timestampMs(metadata.get(6)) : null;
+    const finished = metadata.has(7) ? timestampMs(metadata.get(7)) : null;
+    if ((visible !== null && !(visible >= started)) ||
+        (finished !== null && (!(finished > started) || finished < visible))) return null;
+    if (!step.done) return visible === null ? null : { visible };
+    // ModelUsage: output_tokens, thinking_output_tokens, response_output_tokens.
+    const usage = fields(metadata.get(9), [3, 9, 10]);
+    const output = usage.get(3);
+    if (!Number.isSafeInteger(output) || output !== step.output || finished === null) return null;
+    const split = usage.has(9) || usage.has(10);
+    const response = usage.get(10) ?? 0;
+    const thinking = usage.get(9) ?? 0;
+    if (split && (!Number.isSafeInteger(response) || !Number.isSafeInteger(thinking)
+      || response + thinking !== output)) return null;
+    // Older builds may not separate reasoning. In that case only the whole
+    // step average is available. Do not mix total tokens with a visible span.
+    const estimated = !split || visible === null;
+    const tokens = estimated ? output : response;
+    const elapsed = finished - (estimated ? started : visible);
+    const speed = elapsed >= 1000 && tokens > 0 ? tokens * 1000 / elapsed : null;
+    return { visible, finished, speed, estimated };
+  } catch {
+    return null;
+  }
+}
+
+// Query at most three steps through one read-only connection, only for the
+// displayed turn. A late first/last row is retried by the session cache.
+export function readTurnTimes(directory, id, { user, first, last }) {
+  let db;
+  try {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    db = new DatabaseSync(join(directory, id + ".db"), { readOnly: true });
+    const query = db.prepare("SELECT metadata FROM steps WHERE idx = ? AND length(metadata) <= 4194304");
+    const input = stepTimes(query, id, user);
+    const earliest = stepTimes(query, id, first);
+    const latest = last === first ? earliest : stepTimes(query, id, last);
+    return {
+      started: input?.started ?? user?.at ?? null,
+      visible: earliest?.visible ?? null,
+      finished: latest?.finished ?? null,
+      speed: latest?.speed ?? null,
+      estimated: latest?.estimated ?? false,
+      retry: Boolean((first && !earliest) || (last && !latest)),
+    };
   } catch {
     return null;
   } finally {

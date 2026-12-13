@@ -10,6 +10,7 @@
   "docs/images/monitor-expanded.png",
   "scripts/launch.ps1",
   "scripts/launch-hidden.vbs",
+  "scripts/maintain-versions.ps1",
   "scripts/recover-update.ps1",
   "scripts/update.ps1",
   "src/activity.mjs",
@@ -20,6 +21,8 @@
   "src/output-speed.mjs",
   "src/quota.mjs",
   "src/renderer-quota.mjs",
+  "src/runtime.mjs",
   "src/sessions.mjs",
+  "src/usage-archive.mjs",
   "src/state.mjs"
 ]
