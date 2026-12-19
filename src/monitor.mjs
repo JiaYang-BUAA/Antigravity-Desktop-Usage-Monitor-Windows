@@ -6,9 +6,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { listPages, PageSession } from './cdp.mjs';
-import { quotaPatch, WindowRefresh } from './history-sync.mjs';
+import { quotaPatch, hourPatch, breakdownPatch, WindowRefresh } from './history-sync.mjs';
+import { recordCredits } from './credits.mjs';
 import { UsageArchive } from './usage-archive.mjs';
-import { refreshCadence, nextDelay, recoverAfterExit } from './runtime.mjs';
+import { refreshCadence, nextDelay, recoverAfterExit, createHeartbeat, resumed, retryWindowTimeout } from './runtime.mjs';
 import { locateDesktopPorts, selectQuotaGroup } from './quota.mjs';
 import { createQuotaReader, readDesktopQuota } from './renderer-quota.mjs';
 import { SessionStore } from './sessions.mjs';
@@ -50,6 +51,15 @@ async function probe() {
   }, null, 2));
 }
 
+function liveSession(session) {
+  if (!session) return session;
+  const {agents,...main} = session;
+  const freeze = value => value?.speedRunning && value.turnStartedAt != null
+    ? {...value,turnOutputSpeed:null} : value;
+  return agents ? {...freeze(main), agents:{count:agents.count, main:freeze(agents.main),
+    combined:freeze(agents.combined), children:freeze(agents.children)}} : freeze(main);
+}
+
 async function monitor() {
   if (!Number.isInteger(debugPort) || debugPort < 1 || debugPort > 65535 ||
       !Number.isInteger(appPid) || appPid < 1) {
@@ -64,6 +74,7 @@ async function monitor() {
     new UsageArchive(stateDir).load(),
   ]);
   const { version } = JSON.parse(packageText);
+  const heartbeat = createHeartbeat(stateDir,appPid,version);
   const installDirectory = dirname(fileURLToPath(packageFile));
   const updaterShell = process.env.ANTIGRAVITY_MONITOR_PWSH;
   const canUpdate = Boolean(updaterShell && basename(installDirectory) === version);
@@ -73,7 +84,12 @@ async function monitor() {
   const results = new Map();
   const windows = new WindowRefresh(async target => {
     const result = await cyclePage(target);
-    if (sessions.has(target.id)) results.set(target.id,result);
+    if (sessions.has(target.id)) {
+      const previous = results.get(target.id);
+      results.set(target.id,result);
+      if (previous?.mounted !== result.mounted || previous?.matched !== result.matched ||
+          previous?.reason !== result.reason) requestViewRefresh();
+    }
     else results.delete(target.id);
   });
   const readCurrentQuota = createQuotaReader({ locate: verifyDesktop, getPage, healthyProcess });
@@ -160,6 +176,7 @@ async function monitor() {
       const accountKey = raw.accountKey;
       quota = { ...publicQuota(raw), accountEpoch: epochFor(accountKey) };
       quotaHistory = recordAccountQuota(data, accountKey, quota);
+      quota.credits = recordCredits(data, accountKey, quota);
     } catch (error) {
       const reason = error.code === 'empty-quota' ? 'no-quota' :
         ['app-offline', 'no-local-port', 'desktop-quota-unavailable', 'debug-port-mismatch'].includes(error.code)
@@ -235,9 +252,40 @@ async function monitor() {
     nextUpdateAt = appUpdate.nextCheckAt;
   }
 
+  // Historical generation metadata is heavier than token counts. Read it
+  // only for a selected model, coalesce changes and cancel obsolete work.
+  function modelSample(session, model, details) {
+    const previous = session.modelSample;
+    if (!model || typeof model !== 'string' || !details?.rows.some(row => row.model === model)) {
+      previous?.controller.abort();
+      session.modelSample = null;
+      return null;
+    }
+    const {start,end} = details;
+    const now = performance.now();
+    if (previous && previous.model === model && previous.start === start && previous.end === end &&
+        (previous.key === details.key || previous.pending || now - previous.at < 30_000)) {
+      return previous.result;
+    }
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const sample = {model,start,end,key:details.key,controller,pending:true,at:now,result:{model,start,end,pending:true}};
+    session.modelSample = sample;
+    sessionStore.modelSpeed(model,start,end,controller.signal)
+      .catch(() => ({speed:null,count:0}))
+      .then(result => {
+        if (controller.signal.aborted || session.modelSample !== sample) return;
+        sample.result = {model,start,end,...result};
+        sample.pending = false;
+        requestViewRefresh();
+      });
+    return sample.result;
+  }
+
   function getPage(target) {
     let session = sessions.get(target.id);
     if (session && (session.closed || session.origin !== new URL(target.url).origin)) {
+      session.modelSample?.controller.abort();
       session.close();
       sessions.delete(target.id);
       session = null;
@@ -264,6 +312,7 @@ async function monitor() {
       if (sessions.get(target.id) !== session) return {mounted:false,matched:false};
       if (!view) {
         session.statsSignature = undefined;
+        session.hourView = session.breakdown = null;
         const settings = JSON.stringify(data.settings);
         view = await session.evaluate(`(() => {
           window.__antigravityUsagePlacement?.dispose?.();
@@ -277,9 +326,12 @@ async function monitor() {
       }
 
       if (sessions.get(target.id) !== session) return {mounted:false,matched:false};
+      session.conversationId = view?.conversationId ?? null;
       if (!view?.ready) {
+        modelSample(session,null);
+        retryWindowTimeout(session,null);
         session.mounted = false;
-        return { mounted: false, matched: false };
+        return { mounted: false, matched: false, reason:view?.reason ?? 'waiting-composer' };
       }
       if (!session.mounted && quota?.error === 'not-ready') requestQuotaRetry();
       session.mounted = true;
@@ -308,40 +360,65 @@ async function monitor() {
         activity,
         // The renderer advances the live average on its own clock. Sending a
         // different float every poll would invalidate the whole overview.
-        session: local.session?.speedRunning && local.session.turnStartedAt != null
-          ? {...local.session,turnOutputSpeed:null} : local.session,
+        session: liveSession(local.session),
         totals: {...usage.totals, all, archiveError:archive.error || Boolean(data.quotaArchiveError || retrySaveAt)},
         model,
         activePool,
       };
-      let statsSignature;
+      let statsSignature, details;
       if (statsOpen) {
         statsSignature = usage.key;
-        if (view.needsStats || session.statsSignature !== statsSignature) {
-          snapshot.stats = usage.stats;
-          snapshot.history = usage.history;
+        const updates = hourPatch(session.hourView,view.needsStats ? null : view.statsKey,usage);
+        if (updates) snapshot.hourPatch = updates;
+        const {start,end} = view.statsRange ?? {};
+        if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end > start &&
+            end <= now + 26*3600000) {
+          const key = [sessionStore.breakdownRevision,statsSignature,start,end].join('/');
+          details = session.breakdown?.key === key ? session.breakdown :
+            {key,start,end,...sessionStore.breakdown(start,end)};
+          const changes = breakdownPatch(session.breakdown,view.breakdownKey,details);
+          if (changes) snapshot.breakdownPatch = changes;
         }
+        snapshot.modelSample = modelSample(session,view.statsModel,details);
         const sameAccount = session.statsSignature !== undefined && (quota?.accountEpoch ?? null) === view.historyEpoch;
         const patch = quotaPatch(quotaHistory, view.historySince, sameAccount);
         if (patch) snapshot.quotaPatch = patch;
+      } else {
+        if (session.modelSample) modelSample(session,null);
+        session.breakdown = null;
+        session.hourView = null;
       }
       // An idle window needs only the inspection above. Periodically send a full
       // view anyway for theme changes and time-dependent labels. Never cache patches.
       const payload = JSON.stringify(snapshot);
-      const incremental = Boolean(snapshot.quotaPatch || snapshot.stats || view.retry);
+      const incremental = Boolean(snapshot.quotaPatch || snapshot.hourPatch || snapshot.breakdownPatch || view.retry);
       if (!incremental && !view.needsSnapshot && session.lastPayload === payload &&
           performance.now() - session.lastShown < 15_000) {
+        retryWindowTimeout(session,null);
         return { mounted: true, matched: Boolean(local.session) };
       }
       const expected = JSON.stringify({ conversationId: view.conversationId, model: view.model });
       const mounted = await session.evaluate(`window.__antigravityUsagePlacement.show(${expected}, ${payload})`);
+      retryWindowTimeout(session,null);
+      session.mounted = Boolean(mounted);
       if (mounted) {
-        if (statsOpen) session.statsSignature = statsSignature;
+        if (statsOpen) {
+          session.statsSignature = statsSignature;
+          session.hourView = {key:usage.key,history:usage.history};
+          session.breakdown = details;
+        }
         session.lastPayload = incremental ? null : payload;
         session.lastShown = performance.now();
       }
-      return { mounted: Boolean(mounted), matched: Boolean(mounted && local.session) };
-    } catch {
+      return { mounted: Boolean(mounted), matched: Boolean(mounted && local.session),
+        ...(!mounted && {reason:'mount-failed'}) };
+    } catch (error) {
+      if (session && retryWindowTimeout(session,error)) {
+        session.mounted = false;
+        requestViewRefresh();
+        return {mounted:false,matched:false,reason:'timeout'};
+      }
+      session?.modelSample?.controller.abort();
       session?.close();
       if (session && session === sessions.get(target.id)) sessions.delete(target.id);
       return { mounted: false, matched: false };
@@ -355,10 +432,16 @@ async function monitor() {
       const cycleStarted = Date.now();
       // Wall-clock deadlines also drive the visible countdown. Re-arm them if
       // Windows corrects the clock backwards during a long-running session.
-      if (cycleStarted < lastCycleAt) {
+      if (resumed(lastCycleAt,cycleStarted)) {
         nextQuotaAt = nextActivityAt = nextUpdateAt = nextLogScanAt = retrySaveAt = 0;
-        quotaStartedAt = cycleStarted;
-        lastScanStarted = fastUntil = 0;
+        quotaStartedAt = lastScanStarted = 0;
+        fastUntil = cycleStarted + 12000;
+        results.clear();
+        for (const session of sessions.values()) {
+          session.lastPayload = null;
+          session.mounted = false;
+          retryWindowTimeout(session,null);
+        }
       }
       lastCycleAt = cycleStarted;
       viewChanged = false;
@@ -379,7 +462,8 @@ async function monitor() {
       // The store publishes its new view atomically at the end of the scan.
       if (!logTask && Date.now() >= nextLogScanAt) {
         lastScanStarted = Date.now();
-        logTask = sessionStore.refresh().then(async changed => {
+        const activeIds = [...sessions.values()].map(s => s.conversationId).filter(Boolean);
+        logTask = sessionStore.refresh({activeIds}).then(async changed => {
           if (changed) requestViewRefresh();
           archive.view(sessionStore);
           const previousError = archive.error;
@@ -403,6 +487,7 @@ async function monitor() {
         for (const [id, socket] of sessions) {
           if (ports !== hubPorts) break;
           if (ids.has(id)) continue;
+          socket.modelSample?.controller.abort();
           sessions.delete(id);
           results.delete(id);
           socket.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {}).finally(() => socket.close());
@@ -413,6 +498,8 @@ async function monitor() {
         if (counts !== lastCounts) console.log(counts);
         lastCounts = counts;
       }
+      await heartbeat(targets && ports === hubPorts ? [...results.values()] : null,
+        Boolean(quota?.groups?.length && !quota.stale));
       const nextRefreshSeconds = data.settings?.refreshSeconds === 30 ? 30 : 60;
       if (nextRefreshSeconds !== refreshSeconds) nextQuotaAt = Date.now();
       refreshSeconds = nextRefreshSeconds;
@@ -438,6 +525,7 @@ async function monitor() {
     updateAbort.abort();
     await Promise.all([windows.stop(),quotaTask]);
     await Promise.all([...sessions.values()].map(async session => {
+      session.modelSample?.controller.abort();
       await session.evaluate('window.__antigravityUsagePlacement?.dispose()').catch(() => {});
       session.close();
     }));

@@ -3,7 +3,8 @@ import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { readTurnTimes } from "./output-speed.mjs";
+import { setImmediate as yieldTurn } from "node:timers/promises";
+import { readTurnTimes, readVisibleBatch } from "./output-speed.mjs";
 
 const DEFAULT_ROOT = join(homedir(), ".gemini", "antigravity", "brain");
 const FULL_LOG = "transcript_full.jsonl";
@@ -83,6 +84,7 @@ function finishTurn(turn) {
     ? completedAt - first.at : null;
   return {
     ...summarizeUsage(turn),
+    startedAt: first.at,
     completedAt,
     duration,
     estimated: lastStep.completedAt === null,
@@ -107,7 +109,7 @@ function summarizeSession(steps, activeInput, partial) {
   const last = completeTurns.findLast(item => item.answered);
   const usage = summarizeUsage(steps);
   const countCompactions = steps.filter(step => step.compacted).length;
-  return {
+  const session = {
     totalTokens: usage.tokens,
     lastTokens: last?.tokens ?? null,
     cacheRate: usage.cacheRate,
@@ -123,6 +125,7 @@ function summarizeSession(steps, activeInput, partial) {
     // Sorted, unique indices cover the whole log only when they run from zero without gaps.
     partial: partial || !usage.complete || steps.length !== steps.at(-1).index + 1,
   };
+  return { session, last, usage, intervals: withDuration.map(t => [t.startedAt, t.completedAt]) };
 }
 
 function sessionView(record, summary) {
@@ -132,7 +135,7 @@ function sessionView(record, summary) {
   const partial = record.truncated || summary?.step_count > record.steps.at(-1).index + 1;
   // A status change can finish a turn even if no more transcript bytes arrive.
   if (!record.view || record.view.activeInput !== activeInput || record.view.partial !== partial) {
-    record.view = { activeInput, partial, session: summarizeSession(record.steps, activeInput, partial) };
+    record.view = { activeInput, partial, ...summarizeSession(record.steps, activeInput, partial) };
   }
   return { ...record.view.session };
 }
@@ -142,7 +145,18 @@ function latestTurn(steps) {
   const user = steps[start];
   const events = steps.slice(start + 1);
   const first = events.find(step => step.type === "PLANNER_RESPONSE");
-  const last = events.findLast(step => step.type === "PLANNER_RESPONSE" && step.done);
+  // Keep a bounded lookback for short calls and delayed metadata. A model
+  // change inside the turn starts a separate speed window, even mid-call.
+  const recent = [];
+  let model;
+  for (let i = events.length - 1; i >= 0 && recent.length < 10; i--) {
+    const step = events[i];
+    if (step.type !== "PLANNER_RESPONSE") continue;
+    if (model === undefined) model = step.model;
+    if (step.model !== model) break;
+    if (step.done) recent.push(step);
+    if (!user) break;
+  }
   const end = steps.at(-1);
   const contiguous = user && end.index - user.index === events.length;
   let output = null;
@@ -156,15 +170,18 @@ function latestTurn(steps) {
       output = (output ?? 0) + step.output;
     }
   }
-  return { user, first: contiguous ? first : null, last, end, output };
+  return { user, first: contiguous ? first : null, last: recent[0], recent, model, end, output };
+}
+
+function waitingForPrompt({user, end}, summary, active) {
+  const latestInput = summary?.last_user_input_step_index ?? -1;
+  return (user && !user.done) || latestInput > (user?.index ?? -1)
+    || (active && latestInput < 0 && (summary.step_count > end.index + 1 || end.finalReply));
 }
 
 function timingView(record, summary, directory, id, now) {
   const { user, first, last, end, output } = record.turn;
   const active = Boolean(summary && (summary.status !== IDLE || summary.not_fully_idle));
-  const latestInput = summary?.last_user_input_step_index ?? -1;
-  const waiting = (user && !user.done) || latestInput > (user?.index ?? -1)
-    || (active && latestInput < 0 && (summary.step_count > end.index + 1 || end.finalReply));
   const values = {
     lastOutputSpeed: null, outputSpeedEstimated: false, turnOutputSpeed: null,
     firstTokenLatencyMs: null, firstTokenEstimated: false, speedRunning: active,
@@ -172,14 +189,18 @@ function timingView(record, summary, directory, id, now) {
   };
   // A newer user prompt can reach the summary before the JSONL mirror.
   // Never carry a previous turn's speed into the queued/new request.
-  if (waiting || record.truncated || (!first && !last)) return values;
+  if (waitingForPrompt(record.turn, summary, active) || record.truncated || (!first && !last)) return values;
   if ((!record.timing || record.timing.retry) && (!record.retryAt || now >= record.retryAt || record.retryAt > now + 5000)) {
     record.timing = readTurnTimes(directory, id, record.turn);
     record.retryAt = now + 5000;
   }
   const timing = record.timing;
-  values.lastOutputSpeed = timing?.speed ?? null;
-  values.outputSpeedEstimated = values.lastOutputSpeed !== null && timing.estimated;
+  if (timing?.speed != null && (!record.lastRate || timing.rateIndex > record.lastRate.index)) {
+    record.lastRate = { speed: timing.speed, estimated: timing.estimated, index: timing.rateIndex,
+      step: record.turn.recent.find(s => s.index === timing.rateIndex) };
+  }
+  values.lastOutputSpeed = record.lastRate?.speed ?? null;
+  values.outputSpeedEstimated = record.lastRate?.estimated ?? false;
   const started = timing?.started ?? user?.at;
   if (!Number.isFinite(started) || started > now) return values;
   if (timing?.visible != null && timing.visible >= started && timing.visible <= now) {
@@ -295,7 +316,12 @@ async function parseSuffix(handle, source, block, hash, offset, previous) {
     if (parseLine(line)) cursor = null;
   }
   const steps = [...byIndex.values()].sort((a, b) => a.index - b.index);
-  return { ...source, steps, truncated, cursor, turn: latestTurn(steps) };
+  const turn = latestTurn(steps);
+  // Only a verified append can retain the same input object. Never carry a
+  // cached speed through a rewritten log, a queued prompt or a model switch.
+  const sameTurn = turn.user && turn.user === previous?.turn.user && turn.model === previous.turn.model
+    && (!previous.lastRate || byIndex.get(previous.lastRate.index) === previous.lastRate.step);
+  return { ...source, steps, truncated, cursor, turn, lastRate: sameTurn ? previous.lastRate : null };
 }
 
 async function summarySignature(path) {
@@ -313,6 +339,20 @@ async function summarySignature(path) {
     wal?.ino, wal?.mtimeNs, wal?.ctimeNs].join(":");
 }
 
+// A workspace may contain several folders or no folder at all. Never send
+// paths, opaque project identifiers or a guessed primary folder to the UI.
+function projectName(uris) {
+  if (typeof uris !== "string") return "";
+  try {
+    const paths = JSON.parse(uris);
+    if (!Array.isArray(paths) || paths.length !== 1) return "";
+    const uri = new URL(paths[0]);
+    if (uri.protocol !== "file:") return "";
+    const name = decodeURIComponent(uri.pathname.replace(/\/+$/, "").split("/").pop());
+    return /[\\/:\x00-\x1f]/.test(name) ? "" : name.slice(0, 96);
+  } catch { return ""; }
+}
+
 async function readSummaries(path, cache) {
   try {
     const signature = await summarySignature(path);
@@ -321,14 +361,31 @@ async function readSummaries(path, cache) {
     const { DatabaseSync } = await databaseModule;
     const db = new DatabaseSync(path, { readOnly: true });
     try {
-      const rows = db.prepare(
-        "SELECT conversation_id, title, step_count, status, not_fully_idle, parent_conversation_id, last_user_input_step_index FROM conversation_summaries",
-      ).all();
+      const schema = new Set(db.prepare("PRAGMA table_info(conversation_summaries)").all().map(r => r.name));
+      const extra = ["nesting_depth", "agent_name", "workspace_uris", "last_modified_time", "battle_id"]
+        .filter(key => schema.has(key)).map(key => ", " + key).join("");
+      const rows = db.prepare("SELECT conversation_id, title, step_count, status, not_fully_idle, " +
+        "parent_conversation_id, last_user_input_step_index" + extra + " FROM conversation_summaries").all();
       const summaries = new Map(rows.map(row => [row.conversation_id, row]));
+      const children = new Map();
+      for (const row of rows) {
+        row.project = projectName(row.workspace_uris);
+        delete row.workspace_uris;
+        const parent = summaries.get(row.parent_conversation_id);
+        // Forks can also carry parent_conversation_id. Explicit descending
+        // agent links avoid counting those and make cycles impossible.
+        row.child = Boolean(parent && !row.battle_id && cleanTitle(row.agent_name) &&
+          Number.isSafeInteger(parent.nesting_depth) && parent.nesting_depth >= 0 &&
+          row.nesting_depth === parent.nesting_depth + 1);
+        if (!row.child) continue;
+        const list = children.get(row.parent_conversation_id) ?? [];
+        list.push(row.conversation_id);
+        children.set(row.parent_conversation_id, list);
+      }
       const idle = rows.every(row => row.status === IDLE && row.not_fully_idle === 0);
       // Never retain the sqlite connection or rely indefinitely on a file
       // timestamp. Active tasks bypass the cache to pick up status changes.
-      return { summaries, idle, signature: idle ? signature : null, until: performance.now() + 15_000 };
+      return { summaries, children, idle, signature: idle ? signature : null, until: performance.now() + 15_000 };
     } finally {
       db.close();
     }
@@ -383,14 +440,14 @@ function sumSteps(steps, ancestors) {
       if (key !== null) ancestorSteps.add(key);
     }
   }
+  const ownSteps = ancestorSteps.size ? steps.filter(step => !ancestorSteps.has(stableStepKey(step))) : steps;
   const dayTotals = new Map();
   const hourTotals = new Map();
   let total = null;
-  for (const step of steps) {
+  for (const step of ownSteps) {
     const { input, cache, output, at } = step;
     const hasCounts = input !== null || cache !== null || output !== null;
     if (!hasCounts && !(step.type === "PLANNER_RESPONSE" && step.done)) continue;
-    if (ancestorSteps.size && ancestorSteps.has(stableStepKey(step))) continue;
     const count = (input ?? 0) + (cache ?? 0) + (output ?? 0);
     if (hasCounts) total = (total ?? 0) + count;
     if (at === null) continue;
@@ -398,7 +455,7 @@ function sumSteps(steps, ancestors) {
     if (hasCounts) dayTotals.set(day, (dayTotals.get(day) ?? 0) + count);
     addHour(hourTotals, localHour(at), hasCounts ? count : null, step);
   }
-  return { dayTotals, hourTotals, total };
+  return { dayTotals, hourTotals, total, ownSteps };
 }
 
 function accumulate(dayTotals, hourTotals, byId, summaries, timeZone) {
@@ -429,14 +486,238 @@ function accumulate(dayTotals, hourTotals, byId, summaries, timeZone) {
   return total;
 }
 
+function priorityIds(activeIds, records, before, summaries) {
+  const ids = new Set(activeIds);
+  const links = new Map();
+  for (const [id, row] of summaries) {
+    const old = before.get(id);
+    if (!old || row.status !== IDLE || row.not_fully_idle !== 0 || row.status !== old.status ||
+        row.not_fully_idle !== old.not_fully_idle || row.last_modified_time !== old.last_modified_time ||
+        row.last_user_input_step_index !== old.last_user_input_step_index ||
+        row.step_count !== old.step_count || row.parent_conversation_id !== old.parent_conversation_id) ids.add(id);
+    if (row.parent_conversation_id) {
+      const family = links.get(row.parent_conversation_id) ?? [];
+      family.push(id);
+      links.set(row.parent_conversation_id, family);
+    }
+  }
+  for (const [id, record] of records) {
+    if (record.retryRead || record.truncated || (before.has(id) && !summaries.has(id))) ids.add(id);
+  }
+  // New members are visited by Set iteration. Include the whole affected
+  // family, even if the child append beats the parent status update.
+  for (const id of ids) {
+    const parent = summaries.get(id)?.parent_conversation_id;
+    if (parent) ids.add(parent);
+    for (const child of links.get(id) ?? []) ids.add(child);
+  }
+  // Unlike readdir, window and database IDs are not trusted filenames.
+  return [...ids].filter(id => typeof id === "string" && /^[a-zA-Z0-9_-]{1,160}$/.test(id));
+}
+
+function unionDuration(spans) {
+  if (!spans.length) return null;
+  let end = -Infinity, total = 0;
+  for (const [a, b] of spans.sort((l, r) => l[0] - r[0])) {
+    total += Math.max(0, b - Math.max(a, end));
+    end = Math.max(end, b);
+  }
+  return total;
+}
+
+function sumKnown(items, field) {
+  let result = null;
+  for (const item of items) {
+    if (Number.isFinite(item[field])) result = (result ?? 0) + item[field];
+  }
+  return result;
+}
+
+function mergeUsage(items) {
+  const input = sumKnown(items, "input"), cache = sumKnown(items, "cache");
+  const complete = items.every(item => item.complete);
+  return {input, cache, complete, output:sumKnown(items, "output"), tokens:sumKnown(items, "tokens"),
+    cacheRate: complete && input > 0 ? cache / input * 100 : null};
+}
+
+// Agent transcripts usually begin with a SYSTEM_MESSAGE instead of a
+// USER_INPUT. Use the first task event solely as the timing anchor.
+function agentRecord(record) {
+  if (record.totals.agent) return record.totals.agent;
+  const steps = record.totals.ownSteps;
+  if (!steps.length) return null;
+  const first = steps[0];
+  const anchor = first.type === "SYSTEM_MESSAGE" ? {...first, type:"USER_INPUT"} : first;
+  const turn = latestTurn([anchor, ...steps.slice(1)]);
+  return record.totals.agent = {
+    turn, truncated:record.truncated, usage:summarizeUsage(steps),
+    compactions:steps.filter(s => s.compacted).length,
+    start:anchor.type === "USER_INPUT" && anchor.done ? anchor.at : null,
+    gap:steps.length !== steps.at(-1).index - first.index + 1,
+  };
+}
+
+function alignedAgents(parts, begin, end) {
+  if (!Number.isFinite(begin) || !Number.isFinite(end) || end < begin) return null;
+  const result = [];
+  for (const item of parts) {
+    if ((item.end !== null && item.end < begin) || (item.start !== null && item.start > end)) continue;
+    // No explicit spawn call ID exists in the mirror. Don't attribute a
+    // task that straddles two prompts or lacks a reliable boundary.
+    if (item.start === null || item.end === null || item.start < begin || item.end > end ||
+        item.start > item.end || item.partial) return null;
+    result.push(item);
+  }
+  return result;
+}
+
+function agentGroups(id, record, session, children, records, summaries, directory, now) {
+  const main = {...session};
+  const ids = [...(children.get(id) ?? [])];
+  if (!ids.length) return {main, children:null, count:0, combined:main};
+  const parts = [];
+  for (const childId of ids) {
+    ids.push(...(children.get(childId) ?? []));
+    const child = records.get(childId);
+    const data = child && agentRecord(child);
+    if (!data) continue;
+    const status = summaries.get(childId);
+    const {end} = data.turn;
+    const running = status.status !== IDLE || Boolean(status.not_fully_idle);
+    const finished = end.finalReply || (end.type === "ERROR_MESSAGE" && end.done);
+    parts.push({
+      id:childId, status, data, running, start:data.start,
+      end:running ? now : finished ? end.completedAt ?? end.at : null,
+      partial:child.truncated || data.gap || status.step_count > end.index + 1,
+    });
+  }
+  const incomplete = parts.length !== ids.length || parts.some(p => p.partial);
+  const usages = parts.map(p => p.data.usage);
+  const childUsage = mergeUsage(usages);
+  const combinedUsage = mergeUsage([record.view.usage, ...usages]);
+  const compactions = sumKnown(parts.map(p => p.data), "compactions");
+  const spans = parts.filter(p => !p.running && p.start !== null && p.end !== null && p.end >= p.start)
+    .map(p => [p.start, p.end]);
+  const {last} = record.view;
+  const previous = !incomplete && last ? alignedAgents(parts, last.startedAt, last.completedAt) : null;
+  const previousUsage = previous?.map(p => p.data.usage);
+  const childLast = previousUsage?.length ? mergeUsage(previousUsage) : null;
+  const combinedLast = previousUsage && last.tokens != null ? mergeUsage([last, ...previousUsage]) : null;
+  const sub = {
+    totalTokens:childUsage.tokens, inputTokens:childUsage.input, outputTokens:childUsage.output,
+    cacheReadTokens:childUsage.cache, cacheRate:incomplete ? null : childUsage.cacheRate,
+    lastTokens:childLast?.tokens ?? null, lastCacheRate:childLast?.cacheRate ?? null,
+    lastCompletedAt:childLast ? last.completedAt : null, compactions,
+    executionMs:unionDuration(spans), executionEstimated:spans.length > 0,
+    partial:incomplete || !childUsage.complete, model:null,
+    speedRunning:false, lastOutputSpeed:null, outputSpeedEstimated:false,
+    turnOutputSpeed:null, turnOutputTokens:null, turnStartedAt:null,
+    firstTokenLatencyMs:null, firstTokenEstimated:false,
+  };
+  const combined = {
+    ...main, totalTokens:combinedUsage.tokens, inputTokens:combinedUsage.input, outputTokens:combinedUsage.output,
+    cacheReadTokens:combinedUsage.cache, cacheRate:incomplete ? null : combinedUsage.cacheRate,
+    lastTokens:combinedLast?.tokens ?? null, lastCacheRate:combinedLast?.cacheRate ?? null,
+    compactions:main.compactions === null || compactions === null ? null : main.compactions + compactions,
+    executionMs:unionDuration([...record.view.intervals, ...spans]),
+    executionEstimated:main.executionEstimated || spans.length > 0,
+    partial:main.partial || sub.partial,
+  };
+  const {user, end} = record.turn;
+  const finish = main.speedRunning ? now : end.finalReply ? end.completedAt ?? record.timing?.finished ?? end.at :
+    end.type === "ERROR_MESSAGE" && end.done ? end.completedAt ?? end.at : null;
+  const waiting = record.truncated || waitingForPrompt(record.turn, summaries.get(id), main.speedRunning);
+  const current = !incomplete && user && !waiting ? alignedAgents(parts, user.at, finish) : null;
+  if (current === null) {
+    combined.turnOutputTokens = combined.turnStartedAt = combined.turnOutputSpeed = null;
+  } else if (current.length) {
+    // Only inspect timing metadata for the newest relevant child, never
+    // open every child's database on each poll or sum concurrent rates.
+    const newest = current.reduce((a,b) => (a.data.turn.last?.at ?? a.start) > (b.data.turn.last?.at ?? b.start) ? a : b);
+    const rate = timingView(newest.data, newest.status, directory, newest.id, now);
+    sub.model = newest.data.turn.model ?? null;
+    sub.lastOutputSpeed = rate.lastOutputSpeed;
+    sub.outputSpeedEstimated = rate.outputSpeedEstimated;
+    sub.firstTokenLatencyMs = rate.firstTokenLatencyMs;
+    sub.firstTokenEstimated = rate.firstTokenEstimated;
+    if (sub.lastOutputSpeed !== null && (main.lastOutputSpeed === null ||
+        newest.data.lastRate?.step?.at > record.lastRate?.step?.at)) {
+      combined.lastOutputSpeed = sub.lastOutputSpeed;
+      combined.outputSpeedEstimated = sub.outputSpeedEstimated;
+    }
+    sub.speedRunning = current.some(p => p.running);
+    const duration = unionDuration(current.map(p => [p.start, p.end]));
+    const outputs = current.map(p => p.data.usage);
+    const output = outputs.every(u => u.complete && u.output !== null) ? sumKnown(outputs, "output") : null;
+    if (duration >= 1000 && output > 0) {
+      sub.turnOutputTokens = output;
+      sub.turnStartedAt = sub.speedRunning ? now - duration : null;
+      sub.turnOutputSpeed = output * 1000 / duration;
+    }
+    if (main.turnStartedAt !== null && main.turnOutputTokens !== null && output !== null) {
+      const elapsed = finish - main.turnStartedAt;
+      combined.turnOutputTokens = main.turnOutputTokens + output;
+      combined.turnOutputSpeed = elapsed >= 1000 ? combined.turnOutputTokens * 1000 / elapsed : null;
+    } else {
+      combined.turnOutputTokens = combined.turnStartedAt = combined.turnOutputSpeed = null;
+    }
+  }
+  return {main, children:sub, combined, count:ids.length};
+}
+
+function calendarDay(time) {
+  const date = new Date(time);
+  return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"),
+    String(date.getDate()).padStart(2, "0")].join("-");
+}
+
+// Reuse immutable normalized steps and the exact same inheritance filter
+// as the global counters. Never persist per-conversation attribution.
+function aggregateBreakdown(records, summaries, start, end) {
+  const rows = [], hours = new Map();
+  for (const [id, record] of records) {
+    const summary = summaries.get(id);
+    const byDay = new Map();
+    for (const step of record.totals.ownSteps) {
+      const {at, input, cache, output} = step;
+      if (at === null || at < start || at >= end) continue;
+      if (input === null && cache === null && output === null) continue;
+      const model = cleanTitle(step.model) || null;
+      const total = (input ?? 0) + (cache ?? 0) + (output ?? 0);
+      const day = calendarDay(at), time = localHour(at);
+      const dayKey = day + "|" + (model ?? ""), hourKey = time + "|" + (model ?? "");
+      if (!byDay.has(dayKey)) byDay.set(dayKey, {
+        day, id, title:cleanTitle(summary?.title).slice(0, 160), model,
+        project:summary?.project ?? "", child:summary?.child === true, total:0, input:0, cache:0, output:0,
+      });
+      if (!hours.has(hourKey)) hours.set(hourKey, {time, model, total:0, input:0, cache:0, output:0});
+      for (const target of [byDay.get(dayKey), hours.get(hourKey)]) {
+        target.total += total;
+        for (const field of ["input", "cache", "output"]) {
+          if (target[field] !== null) target[field] = step[field] === null ? null : target[field] + step[field];
+        }
+      }
+    }
+    for (const row of byDay.values()) rows.push(Object.freeze(row));
+  }
+  return Object.freeze({
+    rows: Object.freeze(rows.sort((a, b) => b.day.localeCompare(a.day) || b.total - a.total)),
+    hours: Object.freeze([...hours.values()].sort((a,b) => a.time - b.time).map(Object.freeze)),
+  });
+}
+
 export class SessionStore {
   #root;
   #summaries = new Map();
+  #children = new Map();
   #summaryCache;
   #byId = new Map();
   #dayTotals = new Map();
   #hours = Object.freeze([]);
   #revision = 0;
+  #breakdownRevision = 0;
+  #breakdowns = new Map();
+  #nextFullScan = 0;
   #all = null;
   #timeZone;
   #refreshing;
@@ -445,37 +726,43 @@ export class SessionStore {
     this.#root = resolve(root);
   }
 
-  refresh() {
+  refresh({activeIds} = {}) {
     if (!this.#refreshing) {
-      this.#refreshing = this.#read().finally(() => { this.#refreshing = null; });
+      this.#refreshing = this.#read(activeIds).finally(() => { this.#refreshing = null; });
     }
     return this.#refreshing;
   }
 
-  async #read() {
+  async #read(activeIds) {
     const summariesPath = join(dirname(this.#root), "conversation_summaries.db");
-    const [foundDirectories, summaries] = await Promise.allSettled([
-      readdir(this.#root, { withFileTypes: true }),
-      readSummaries(summariesPath, this.#summaryCache),
-    ]);
-    const found = foundDirectories.status === "fulfilled";
-    if (!found && foundDirectories.reason.code !== "ENOENT") {
-      this.#summaryCache = null;
-      return;
+    const cache = await readSummaries(summariesPath, this.#summaryCache);
+    const nextSummaries = cache?.summaries ?? this.#summaries;
+    const now = performance.now();
+    const full = !activeIds || !cache || !this.#summaryCache || now >= this.#nextFullScan;
+    let ids;
+    if (full) {
+      try {
+        ids = (await readdir(this.#root, { withFileTypes:true })).filter(e => e.isDirectory()).map(e => e.name);
+      } catch (error) {
+        if (error.code !== "ENOENT") {
+          this.#summaryCache = null;
+          return;
+        }
+        ids = [];
+      }
+      this.#nextFullScan = now + 30_000;
+    } else {
+      ids = priorityIds(activeIds, this.#byId, this.#summaries, nextSummaries);
     }
-    this.#summaryCache = summaries.status === "fulfilled" ? summaries.value : null;
-    const nextSummaries = this.#summaryCache?.summaries ?? this.#summaries;
-    const directories = found ? foundDirectories.value.filter(entry => entry.isDirectory()) : [];
-    const current = new Map();
+    const current = full ? new Map() : new Map(this.#byId);
     // Limit concurrent reads so a first run against a large profile does not exhaust open handles.
-    for (let offset = 0; offset < directories.length; offset += 16) {
-      const batch = directories.slice(offset, offset + 16);
-      await Promise.all(batch.map(async entry => {
-        const id = entry.name;
+    for (let offset = 0; offset < ids.length; offset += 16) {
+      const batch = ids.slice(offset, offset + 16);
+      await Promise.all(batch.map(async id => {
         const previous = this.#byId.get(id);
         try {
           const source = await findTranscript(join(this.#root, id));
-          if (!source) return;
+          if (!source) { current.delete(id); return; }
           const unchanged = previous?.file === source.file && previous.signature === source.signature && !previous.retryRead;
           let record = unchanged ? previous : await readTranscript(source, previous) ?? previous;
           // A writer may briefly expose an empty file or a torn line during a rewrite.
@@ -496,6 +783,15 @@ export class SessionStore {
     const reuseTotals = timeZone === this.#timeZone && current.size === this.#byId.size
       && sameParents(this.#summaries, nextSummaries)
       && [...current].every(([id, record]) => this.#byId.get(id) === record);
+    if (!reuseTotals || (nextSummaries !== this.#summaries && [...nextSummaries].some(([id, row]) => {
+      const old = this.#summaries.get(id);
+      return old?.title !== row.title || old?.project !== row.project || old?.child !== row.child;
+    }))) {
+      this.#breakdownRevision++;
+      this.#breakdowns.clear();
+    }
+    this.#summaryCache = cache;
+    if (cache) this.#children = cache.children;
     if (reuseTotals) {
       this.#summaries = nextSummaries;
       return false;
@@ -514,11 +810,55 @@ export class SessionStore {
   }
 
   get revision() { return this.#revision; }
+  get breakdownRevision() { return this.#breakdownRevision; }
 
   // A missing or unreadable summary database must not trigger idle backoff.
   get hasRunning() { return this.#summaryCache?.idle !== true; }
 
   allHours() { return this.#hours; }
+
+  breakdown(start = -Infinity, end = Infinity) {
+    const key = start + "/" + end;
+    if (!this.#breakdowns.has(key)) {
+      if (this.#breakdowns.size >= 4) this.#breakdowns.delete(this.#breakdowns.keys().next().value);
+      this.#breakdowns.set(key, aggregateBreakdown(this.#byId, this.#summaries, start, end));
+    }
+    return this.#breakdowns.get(key);
+  }
+
+  // On demand only. Hold a stable set of normalized step references across
+  // scans and close each read-only database before yielding to other windows.
+  async modelSpeed(model, start = -Infinity, end = Infinity, signal) {
+    signal?.throwIfAborted();
+    const wanted = cleanTitle(model);
+    if (!wanted || !(start < end)) return {speed:null, count:0};
+    const directory = join(dirname(this.#root), "conversations");
+    const records = [...this.#byId].map(([id, record]) => [id, record.totals.ownSteps]);
+    let tokens = 0, elapsed = 0, count = 0, inspected = 0;
+    for (const [id, steps] of records) {
+      const batch = [];
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i];
+        if (step.type === "PLANNER_RESPONSE" && step.done && step.output > 0 &&
+            step.at !== null && step.at >= start && step.at < end && cleanTitle(step.model) === wanted) {
+          batch.push(step);
+        }
+        const flush = batch.length === 32 || (batch.length && i === steps.length - 1);
+        if (++inspected < 2048 && !flush) continue;
+        inspected = 0;
+        await yieldTurn();
+        signal?.throwIfAborted();
+        if (!flush) continue;
+        const sample = readVisibleBatch(directory, id, batch);
+        batch.length = 0;
+        if (!sample) continue;
+        tokens += sample.tokens;
+        elapsed += sample.elapsed;
+        count += sample.count;
+      }
+    }
+    return {speed:elapsed >= 500 && Number.isSafeInteger(tokens) ? tokens * 1000 / elapsed : null, count};
+  }
 
   resolveTitle(title) {
     const wanted = cleanTitle(title);
@@ -537,6 +877,7 @@ export class SessionStore {
     if (session) {
       const directory = join(dirname(this.#root), "conversations");
       Object.assign(session, timingView(record, summary, directory, conversationId, now));
+      session.agents = agentGroups(conversationId, record, session, this.#children, this.#byId, this.#summaries, directory, now);
     }
     const snapshot = {
       session,

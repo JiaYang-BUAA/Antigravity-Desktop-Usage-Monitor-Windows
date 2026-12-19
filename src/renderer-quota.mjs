@@ -65,6 +65,7 @@ export async function captureDesktopQuota(accountScope) {
     groups: raw.response.groups.map(group => ({
       groupId: group.groupId,
       displayName: group.displayName,
+      description: group.description,
       buckets: (group.buckets ?? []).map(bucket => ({
         bucketId: bucket.bucketId,
         displayName: bucket.displayName,

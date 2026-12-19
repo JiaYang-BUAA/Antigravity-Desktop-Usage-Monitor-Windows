@@ -16,6 +16,7 @@
   "src/activity.mjs",
   "src/app-update.mjs",
   "src/cdp.mjs",
+  "src/credits.mjs",
   "src/history-sync.mjs",
   "src/monitor.mjs",
   "src/output-speed.mjs",

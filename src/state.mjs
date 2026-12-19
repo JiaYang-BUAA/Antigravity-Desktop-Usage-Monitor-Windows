@@ -2,6 +2,7 @@ import { copyFile, mkdir, readFile, rename, stat, unlink, writeFile } from 'node
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { cachedMohanPost } from './activity.mjs';
+import { readCreditBooks } from './credits.mjs';
 import { packQuota, recentSamples, unpackQuota } from './history-sync.mjs';
 
 const retentionMs = 31 * 24 * 60 * 60 * 1000;
@@ -60,7 +61,10 @@ function cachedReading(quota, now) {
         remaining: bucket.remaining, resetAt: Number.isFinite(bucket.resetAt) ? bucket.resetAt : null,
       });
     }
-    if (buckets.length) groups.push({ id: group.id, name: typeof group.name === 'string' ? group.name : group.id, buckets });
+    const models = Array.isArray(group.models)
+      ? group.models.filter(name => typeof name === 'string' && name.length <= 160).slice(0, 128) : [];
+    if (buckets.length) groups.push({ id: group.id, name: typeof group.name === 'string' ? group.name : group.id,
+      buckets, ...(models.length && { models }) });
   }
   return groups.length ? { readAt: quota.readAt, groups } : null;
 }
@@ -101,7 +105,7 @@ export function fallbackQuota(data, accountKey, error, now = Date.now()) {
 // sample, account, setting or post changes. A clean shutdown flushes the rest.
 export function needsStateSave(previous, data) {
   if (previous.settings !== data.settings || previous.activityPost !== data.activityPost ||
-      previous.accountTag !== data.accountTag) return true;
+      previous.accountTag !== data.accountTag || previous.creditRevision !== data.creditRevision) return true;
   if (previous.quotaAccounts === data.quotaAccounts) return false;
   const accounts = Object.keys(data.quotaAccounts);
   if (accounts.length !== Object.keys(previous.quotaAccounts).length) return true;
@@ -186,6 +190,7 @@ export async function loadState(directory) {
   return {
     settings: file?.settings && typeof file.settings === 'object' && !Array.isArray(file.settings) ? file.settings : null,
     quotaAccounts, accountTag, activityPost: cachedMohanPost(file?.activityPost),
+    creditBooks: readCreditBooks(file?.creditBooks),
     ...(damaged ? {quotaArchiveError:true} : {}),
     ...(migrate ? {quotaMigrationPending:true} : {}),
   };
@@ -235,5 +240,6 @@ export async function saveState(directory, data) {
   }
   const {settings, accountTag, activityPost} = data;
   await writeJson(directory,'monitor.json',{settings,accountTag,activityPost,quotaAccounts,quotaHistory,
+    creditBooks:data.creditBooks,
     ...(keys.length ? {quotaArchive:1} : {})});
 }

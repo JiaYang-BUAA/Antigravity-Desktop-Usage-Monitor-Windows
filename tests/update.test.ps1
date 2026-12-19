@@ -96,7 +96,13 @@ function Test-AppRestart {
     function Get-AntigravityMainProcess { if ($fixture.current) { $fixture.current } }
     function Get-Process { param($Name) $true }
     function Get-Item { param($LiteralPath) @{VersionInfo=@{FileVersion='2.40.0'}} }
-    function Request-IdleAppExit { param($Process) $fixture.requests++; return $fixture.idle }
+    function Request-IdleAppExit {
+        param($Process)
+        $fixture.requests++
+        if (!$fixture.idle) { return 'busy-or-unavailable' }
+        if ($fixture.action -eq 'denied') { return 'tray-foreground-denied' }
+        return 'requested'
+    }
     function Test-LocalAgentIdle { return $fixture.idle }
     function Confirm-UpdateRecovery {
         $fixture.prompts++
@@ -107,6 +113,20 @@ function Test-AppRestart {
         return $true
     }
 
+    function New-TrayEntry($Name, $Enabled=$true) {
+        [pscustomobject]@{Current=[pscustomobject]@{Name=$Name;IsEnabled=$Enabled}}
+    }
+    $open=New-TrayEntry 'Open Antigravity'
+    $idle=New-TrayEntry 'No agents running' $false
+    $busy=New-TrayEntry '1 agent running' $false
+    $quit=New-TrayEntry 'Quit'
+    Assert-Equal (Get-RecoveryQuitItem @($idle,$open,$quit)).Item $quit 'Exact idle menu'
+    Assert-Equal (Get-RecoveryQuitItem @($busy,$open,$quit)).Status 'tray-not-idle' 'Live agent blocks quit'
+    Assert-Equal (Get-RecoveryQuitItem @($busy,$idle,$open,$quit)).Status 'tray-not-idle' 'Conflicting status'
+    Assert-Equal (Get-RecoveryQuitItem @($open,$quit)).Status 'tray-not-idle' 'No status'
+    Assert-Equal (Get-RecoveryQuitItem @($idle,$quit)).Status 'tray-unrecognized' 'Unknown menu'
+    Assert-Equal (Get-RecoveryQuitItem @($idle,$open,$quit,$quit)).Status 'tray-no-quit' 'Ambiguous Quit'
+    Assert-Equal (Get-RecoveryQuitItem @($idle,$open,(New-TrayEntry 'Quit' $false))).Status 'tray-no-quit' 'Disabled Quit'
     Assert-Equal (Wait-UpdateRestart '2.39.0' $since 0).ProcessId 888 'Fresh updated app'
     Assert-Equal (Test-UpdateRestart $candidate $since '2.40.0') $false 'No version transition'
     Assert-Equal (Test-UpdateRestart $candidate ([datetime]::Now) '2.39.0') $false 'Old process'
@@ -114,7 +134,9 @@ function Test-AppRestart {
     Assert-Equal (Wait-UpdateRestart '2.39.0' $since 0) $null 'Manual quit'
     $fixture.current=$candidate
     $original=$candidate.CommandLine
-    foreach ($line in @('Antigravity.exe','Antigravity.exe --updated --type=renderer','Antigravity.exe --updated example://link')) {
+    $candidate.CommandLine='Antigravity.exe --updated --force-run'
+    Assert-Equal (Wait-UpdateRestart '2.39.0' $since 0).ProcessId 888 'Updated with force-run'
+    foreach ($line in @('Antigravity.exe','Antigravity.exe --force-run','Antigravity.exe --updated --force-run --import=sidecar','Antigravity.exe --updated --type=renderer','Antigravity.exe --updated example://link')) {
         $candidate.CommandLine=$line
         Assert-Equal (Wait-UpdateRestart '2.39.0' $since 0) $null 'Ignore other launches'
     }
@@ -140,12 +162,53 @@ function Test-AppRestart {
     $fixture.action='busy'
     Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'busy-or-unavailable' 'Busy during dialog'
     $fixture.idle=$true
+    $fixture.action='denied'
+    Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'tray-foreground-denied' 'Menu denied must not restart'
     $fixture.action='continue'
     $fixture.exits=$false
     Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'quit-timeout' 'No forced exit'
     $fixture.exits=$true
     Assert-Equal (Invoke-UpdateRecovery $candidate $process $since '2.39.0') 'restart' 'Restart only after a normal exit'
     Write-Output 'App restart checks passed.'
+}
+
+function Test-HiddenRecovery([string]$Directory) {
+    # Run Node -> WScript -> PowerShell for real. Simulate the time when
+    # the installer has removed the executable, without touching a live app.
+    $scripts = Join-Path $Directory 'scripts'
+    $src = Join-Path $Directory 'src'
+    $state = Join-Path $Directory 'AntigravityUsageMonitor'
+    foreach ($dir in $scripts,$src,$state) { [void][IO.Directory]::CreateDirectory($dir) }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../src/runtime.mjs') -Destination $src
+    foreach ($name in 'launch.ps1','launch-hidden.vbs') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../scripts/$name") -Destination $scripts
+    }
+    Set-Content -LiteralPath (Join-Path $scripts 'recover-update.ps1') -Value @'
+function Wait-UpdateRestart($PreviousVersion,$Since) {
+    Start-Sleep -Milliseconds 400
+    if ($PreviousVersion -ne '2.40.1' -or $script:appPath -ne (Join-Path $env:LOCALAPPDATA 'Antigravity.exe') -or
+        (Test-Path -LiteralPath $script:appPath)) { throw 'Wrong handoff' }
+    Set-Content -LiteralPath (Join-Path $state 'entered') -Value 'yes'
+}
+'@
+    $probe = Join-Path $src 'exit.mjs'
+    Set-Content -LiteralPath $probe -Value @'
+import {recoverAfterExit} from './runtime.mjs';
+import {join} from 'node:path';
+const [base, shell] = process.argv.slice(2);
+Object.assign(process.env, {LOCALAPPDATA:base, ANTIGRAVITY_MONITOR_PWSH:shell,
+  ANTIGRAVITY_MONITOR_APP:join(base,'Antigravity.exe'), ANTIGRAVITY_MONITOR_VERSION:'2.40.1'});
+await recoverAfterExit(Date.now());
+'@
+    & node $probe $Directory ([Environment]::ProcessPath)
+    Assert-Equal $LASTEXITCODE 0 'Detached handoff'
+    $log = Join-Path $state 'recovery.log'
+    for ($i=0; $i -lt 100; $i++) {
+        if ((Test-Path -LiteralPath $log) -and (Get-Content -LiteralPath $log -Tail 1) -match 'no-matching-restart') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-Equal (Test-Path -LiteralPath (Join-Path $state 'entered')) $true 'Recovery survives Node exit and missing executable'
+    Assert-Equal ((Get-Content -LiteralPath $log -Tail 1) -match 'no-matching-restart') $true 'No app opened after ordinary exit'
 }
 
 function Test-MonitorHandoff([string]$Directory) {
@@ -168,7 +231,7 @@ function Test-MonitorHandoff([string]$Directory) {
         Set-Content -LiteralPath $entry -Value $code
         $recovery=Join-Path $scripts 'recover-update.ps1'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../scripts/recover-update.ps1') -Destination $recovery
-        Add-Content -LiteralPath $recovery -Value 'function Request-IdleAppExit { $flow.quit++; return $true }'
+        Add-Content -LiteralPath $recovery -Value "function Request-IdleAppExit { `$flow.quit++; return 'requested' }"
         Add-Content -LiteralPath $recovery -Value 'function Test-LocalAgentIdle { return $true }'
         Add-Content -LiteralPath $recovery -Value 'function Confirm-UpdateRecovery { return $true }'
         $flow=@{pid=901; quit=0; starts=0; version='2.39.0'; epoch=[datetime]::Now.AddSeconds(-18)}
@@ -355,6 +418,7 @@ try {
     Assert-Equal (Test-Path -LiteralPath (Join-Path $testRoot.FullName 'escape')) $false 'No file outside installation'
     Test-LaunchActivation (Join-Path $testRoot.FullName 'activation')
     Test-AppRestart
+    Test-HiddenRecovery (Join-Path $testRoot.FullName 'hidden handoff')
     Test-MonitorHandoff (Join-Path $testRoot.FullName 'handoff')
     Write-Output 'Updater tests passed: download validation, staged activation, opt-out, and state preservation.'
 } finally {

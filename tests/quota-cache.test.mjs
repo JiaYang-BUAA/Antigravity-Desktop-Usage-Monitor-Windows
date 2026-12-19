@@ -19,6 +19,16 @@ function reading(readAt, remaining) {
   };
 }
 
+test('the latest reading retains model membership without copying it into historical samples', () => {
+  const data = { quotaAccounts: {} };
+  const now = Date.now();
+  const quota = reading(now, 0.4);
+  quota.groups[0].models = ['Gemini Helium', 'Gemini 4 Neon'];
+  const history = recordAccountQuota(data, first, quota, now);
+  assert.deepEqual(fallbackQuota(data, first, 'missing', now).groups[0].models, quota.groups[0].models);
+  assert.equal(JSON.stringify(history).includes('Helium'), false);
+});
+
 test('unchanged polls refresh memory but only new samples and changes require a write', () => {
   const data = { quotaAccounts: {} };
   const start = Date.now();

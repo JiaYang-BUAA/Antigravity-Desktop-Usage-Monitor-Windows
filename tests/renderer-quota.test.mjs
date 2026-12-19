@@ -105,6 +105,7 @@ test('reads the desktop protobuf quota and preserves the existing account finger
         assert.equal(forceRefresh, false);
         return { response: { groups: [{
           displayName: 'Gemini',
+          description: 'Models within this group: Gemini 4 Neon, Gemini Helium',
           buckets: [
             { bucketId: 'gemini-weekly', window: 'weekly',
               remaining: { case: 'remainingFraction', value: 0 },
@@ -127,6 +128,7 @@ test('reads the desktop protobuf quota and preserves the existing account finger
     document: { querySelector: () => element }, TextEncoder, crypto: webcrypto,
   });
   const { groups, creditBalance } = normalizeQuota(result);
+  assert.deepEqual(Array.from(groups[0].models), ['Gemini 4 Neon', 'Gemini Helium']);
   assert.equal(groups[0].buckets[0].remaining, 0);
   assert.equal(groups[0].buckets[0].resetAt, Number(resetSeconds) * 1000 + 500);
   assert.equal(groups[0].buckets[1].remaining, null);

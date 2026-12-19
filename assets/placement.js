@@ -13,7 +13,36 @@
   `;
   document.head.append(placeholderStyle);
   let mountedContext = null;
+  let lastAttempt = null;
   let needsSnapshot = true;
+  let lastCheck = Date.now();
+  // Retry only during a transition. Background polls must not start another
+  // burst while the user stays on a page without a composer.
+  const retryAt = [250, 1000, 3000];
+  let retryIndex = 0;
+  let retryTimer = null;
+  let disposed = false;
+
+  function resetRetries() {
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
+    retryIndex = 0;
+  }
+
+  function unavailable() {
+    if (mountedContext) window.__antigravityUsageMonitor.unmount();
+    mountedContext = null;
+    needsSnapshot = true;
+    if (!disposed && !document.hidden && retryTimer === null && retryIndex < retryAt.length) {
+      const delay = retryAt[retryIndex] - (retryAt[retryIndex - 1] ?? 0);
+      retryIndex++;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!disposed && !document.hidden) reconcile();
+      }, delay);
+    }
+    return false;
+  }
 
   function mainVisible(element) {
     return !element.closest(auxiliary) &&
@@ -46,7 +75,8 @@
     if (!uuid.test(conversationId ?? '')) conversationId = null;
     const selector = box.querySelector(modelSelector);
     const slot = modelSlot(selector, box);
-    const label = selector?.getAttribute('aria-label') ?? '';
+    // While a turn is running the accessible label appends a /btw hint.
+    const label = (selector?.getAttribute('aria-label') ?? '').replace(/[.。]\s*[^.。]*\/btw\b.*$/i, '');
     const model = (label.match(/^(?:Select model, current|选择模型[，,]当前为|選擇模型[，,]目前為)[:：]\s*(.+)$/i)?.[1]
       ?? selector?.textContent ?? '').trim().slice(0, 100) || null;
     return { slot, conversationId, model };
@@ -56,21 +86,29 @@
     return current.conversationId === expected.conversationId && current.model === expected.model;
   }
 
-  function reconcile(current = inspect()) {
+  function reconcile(current = inspect(), restored = false) {
+    const now = Date.now();
+    if (now < lastCheck || now - lastCheck > 30000) resetRetries();
+    lastCheck = now;
+    // A new conversation can appear after the initial page used up all three
+    // retries. Re-arm once for that transition, not on every failed inspection.
+    if (current.slot && retryTimer === null &&
+        (lastAttempt?.slot !== current.slot || !sameContext(current, lastAttempt))) retryIndex = 0;
+    lastAttempt = current;
     const monitor = window.__antigravityUsageMonitor;
-    if (!current.slot) {
-      if (mountedContext) monitor.unmount();
-      mountedContext = null;
-      return;
-    }
-    const changed = !mountedContext || !sameContext(current, mountedContext);
+    if (!current.slot) return unavailable();
+    const changed = mountedContext?.slot !== current.slot || !sameContext(current, mountedContext);
     if (changed) {
       needsSnapshot = true;
       monitor.prepareContext(current.model);
     }
-    if (!monitor.mount(current.slot, 'afterend', { inline: true })) return;
+    if (!monitor.mount(current.slot, 'afterend', { inline: true })) return unavailable();
+    const host = current.slot.nextElementSibling;
+    if (host?.id !== 'antigravity-usage-monitor' || !host.isConnected) return unavailable();
+    resetRetries();
     mountedContext = current;
-    if (changed) window.__antigravityMonitorViewChanged?.('');
+    if (changed || restored) wake();
+    return true;
   }
 
   const observer = new MutationObserver(records => {
@@ -89,12 +127,23 @@
   // Wake the backend on navigation, restore and likely submits. Do not
   // relay keystrokes, text or UI events from unrelated editors.
   function wake() { window.__antigravityMonitorViewChanged?.(''); }
+  function restore() {
+    if (document.hidden) {
+      resetRetries();
+      wake();
+      return;
+    }
+    if (retryTimer === null) retryIndex = 0;
+    if (!reconcile(inspect(), true)) wake();
+  }
   function submit(event) {
     if (event.type === 'keydown' && (event.key !== 'Enter' || event.shiftKey || event.isComposing)) return;
     if (event.type === 'click' && !event.target?.closest?.('button')) return;
     if (event.target?.closest?.(boxSelector)) wake();
   }
-  document.addEventListener?.('visibilitychange', wake);
+  document.addEventListener?.('visibilitychange', restore);
+  window.addEventListener?.('pageshow', restore);
+  window.addEventListener?.('focus', restore);
   document.addEventListener?.('keydown', submit, true);
   document.addEventListener?.('click', submit, true);
   observer.observe(document.documentElement, {
@@ -108,22 +157,26 @@
   window.__antigravityUsagePlacement = {
     inspect() {
       const current = inspect();
-      reconcile(current);
+      const ready = reconcile(current);
       const monitor = window.__antigravityUsageMonitor;
-      return { ready: Boolean(current.slot), conversationId: current.conversationId, model: current.model,
+      return { ready, reason: ready ? 'mounted' : current.slot ? 'mount-failed' : 'waiting-composer',
+        conversationId: current.conversationId, model: current.model,
         hidden: document.hidden, needsSnapshot, settings: monitor.getSettings(), ...monitor.getDemand() };
     },
     show(expected, snapshot) {
       const current = inspect();
-      reconcile(current);
-      if (!current.slot || !sameContext(current, expected)) return false;
+      if (!reconcile(current) || !sameContext(current, expected)) return false;
       window.__antigravityUsageMonitor.update(snapshot);
       needsSnapshot = false;
       return true;
     },
     dispose() {
+      disposed = true;
+      resetRetries();
       observer.disconnect();
-      document.removeEventListener?.('visibilitychange', wake);
+      document.removeEventListener?.('visibilitychange', restore);
+      window.removeEventListener?.('pageshow', restore);
+      window.removeEventListener?.('focus', restore);
       document.removeEventListener?.('keydown', submit, true);
       document.removeEventListener?.('click', submit, true);
       placeholderStyle.remove();

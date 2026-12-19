@@ -179,6 +179,7 @@ try {
         @{
           groupId = $group.groupId
           displayName = $group.displayName
+          description = $group.description
           buckets = @(foreach ($bucket in $group.buckets) {
             @{
               bucketId = $bucket.bucketId
@@ -274,19 +275,33 @@ export function normalizeQuota(payload, readAt = Date.now()) {
     if (!buckets.length) continue;
     const poolIds = new Set(buckets.map(({ id }) => id.replace(/-(?:weekly|daily|\d+[hd])$/i, '')));
     const id = validId(group.groupId) ? group.groupId : poolIds.size === 1 ? [...poolIds][0] : buckets[0].id;
-    groups.push({ id, name: label(group.displayName, id), buckets });
+    const listed = typeof group.description === 'string' && group.description.length <= 4096
+      ? group.description.match(/^Models within this group:\s*(.+)$/i)?.[1] : null;
+    const models = listed?.split(',').map(name => label(name, '')).filter(Boolean);
+    groups.push({ id, name: label(group.displayName, id), buckets, ...(models?.length && { models }) });
   }
   if (!groups.some(group => group.buckets.some(bucket => bucket.remaining !== null))) throw failure('empty-quota');
   return { groups, readAt, creditBalance: creditAmount(payload.creditBalance) };
 }
 
-// The desktop response names quota pools without enumerating model IDs.
-// Only recognize known model families and leave mixed or unknown models unselected.
+function modelKey(name) {
+  return typeof name === 'string' ? name.trim().toLowerCase().replace(/[\s_]+/g, '-') : '';
+}
+
 export function selectQuotaGroup(groups, model) {
-  const modelId = typeof model === 'string' ? model.trim().toLowerCase().replace(/[ _]+/g, '-') : '';
+  const modelId = modelKey(model);
+  if (!modelId) return null;
+  // Prefer the desktop's own model list. Only strip a known effort suffix,
+  // so a new variant cannot inherit a different model's quota by prefix.
+  const base = modelId.replace(/-(?:extra-high|high|medium|low|极高|高|中|低)$/, '');
+  for (const key of new Set([modelId, base])) {
+    const matches = groups.filter(group => group.models?.some(name => modelKey(name) === key));
+    if (matches.length) return matches.length === 1 ? matches[0] : null;
+  }
+  // Older responses and saved readings may have no model list.
   let id = null;
   if (/^gemini-(?:4(?:\.\d+)?-)?argon(?:-|$)/.test(modelId)) id = 'gemini-argon-wtu';
-  else if (/^gemini-(?:\d+(?:\.\d+)?-)?(?:neon|carbon|hydrogen|flash|pro)(?:-|$)/.test(modelId)) id = 'gemini';
+  else if (/^gemini-(?:\d+(?:\.\d+)?-)?(?:neon|carbon|hydrogen|helium|flash|pro)(?:-|$)/.test(modelId)) id = 'gemini';
   else if (/^(?:claude|gpt)(?:-|$)/.test(modelId)) id = '3p';
   return id ? groups.find(group => group.id === id) ?? null : null;
 }

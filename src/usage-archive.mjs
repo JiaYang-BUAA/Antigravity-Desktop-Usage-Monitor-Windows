@@ -112,7 +112,7 @@ export class UsageArchive {
     let history, stats;
     this.#view = {key,totals,timed,
       get history() {
-        return history ??= rows.filter(b => b.total != null).map(({time,total}) => ({time,total}));
+        return history ??= rows.filter(b => b.total != null);
       },
       get stats() {
         const first = dateKey(now)-6;

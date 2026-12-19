@@ -68,6 +68,41 @@ export function quotaPatch(history, since, sameAccount) {
   return {replace:false, from:history[0].time, points:history.slice(lo + 1)};
 }
 
+// A renderer must acknowledge the exact base revision. A changed hour can
+// shrink or disappear after a live log is rewritten. Never assume append only.
+export function hourPatch(previous, acknowledged, view) {
+  if (!previous || previous.key !== acknowledged)
+    return {key:view.key, replace:true, rows:view.history};
+  if (previous.key === view.key) return null;
+  const old = new Map(previous.history.map(row => [row.time, row]));
+  const rows = [];
+  for (const row of view.history) {
+    const before = old.get(row.time);
+    if (!before || before.total !== row.total || before.input !== row.input ||
+        before.cache !== row.cache || before.output !== row.output) rows.push(row);
+    old.delete(row.time);
+  }
+  return {key:view.key, base:previous.key, rows, removed:[...old.keys()]};
+}
+
+// Keep model and conversation details out of closed windows. For an open
+// range most rows are stable, including when the newest hour changes.
+export function breakdownPatch(previous, acknowledged, next) {
+  if (!previous || previous.key !== acknowledged || previous.start !== next.start || previous.end !== next.end)
+    return {replace:true,...next};
+  if (previous.key === next.key) return null;
+  const delta = (before, after) => {
+    let first = 0, tail = 0;
+    const max = Math.min(before.length,after.length);
+    const equal = (a,b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+    while (first < max && equal(before[first],after[first])) first++;
+    while (first + tail < max && equal(before.at(-1-tail),after.at(-1-tail))) tail++;
+    return {first,tail,add:after.slice(first,after.length-tail)};
+  };
+  return {key:next.key,base:previous.key,start:next.start,end:next.end,
+    rows:delta(previous.rows,next.rows),hours:delta(previous.hours,next.hours)};
+}
+
 // At most one inspection and one pending refresh per window. A slow renderer
 // cannot delay refreshes of any other window. Intermediate requests coalesce.
 export class WindowRefresh {

@@ -81,35 +81,82 @@ function stepTimes(query, id, step) {
     const estimated = !split || visible === null;
     const tokens = estimated ? output : response;
     const elapsed = finished - (estimated ? started : visible);
-    const speed = elapsed >= 1000 && tokens > 0 ? tokens * 1000 / elapsed : null;
-    return { visible, finished, speed, estimated };
+    return { index: step.index, visible, finished, tokens, elapsed, estimated };
   } catch {
     return null;
   }
 }
 
-// Query at most three steps through one read-only connection, only for the
-// displayed turn. A late first/last row is retried by the session cache.
-export function readTurnTimes(directory, id, { user, first, last }) {
+// Newest first. Divide sums, never average individual rates: a burst lasting
+// a few milliseconds must not weigh as much as a multi-second response.
+const windowSize = 5;
+function recentRate(valid) {
+  for (let start = 0; start < valid.length; start++) {
+    const estimated = valid[start].estimated;
+    let tokens = 0, elapsed = 0;
+    for (const step of valid.slice(start, start + windowSize)) {
+      if (step.estimated !== estimated) break;
+      tokens += step.tokens;
+      elapsed += step.elapsed;
+    }
+    if (elapsed >= 500 && Number.isSafeInteger(tokens)) {
+      return {speed: tokens * 1000 / elapsed, estimated, rateIndex: valid[start].index};
+    }
+  }
+  return {speed: null, estimated: false};
+}
+
+function withStepQuery(directory, id, read) {
   let db;
   try {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     db = new DatabaseSync(join(directory, id + ".db"), { readOnly: true });
     const query = db.prepare("SELECT metadata FROM steps WHERE idx = ? AND length(metadata) <= 4194304");
-    const input = stepTimes(query, id, user);
-    const earliest = stepTimes(query, id, first);
-    const latest = last === first ? earliest : stepTimes(query, id, last);
-    return {
-      started: input?.started ?? user?.at ?? null,
-      visible: earliest?.visible ?? null,
-      finished: latest?.finished ?? null,
-      speed: latest?.speed ?? null,
-      estimated: latest?.estimated ?? false,
-      retry: Boolean((first && !earliest) || (last && !latest)),
-    };
+    return read(query);
   } catch {
     return null;
   } finally {
     db?.close();
   }
+}
+
+// Historical model comparisons require the visible token split. Mixing
+// whole-step legacy estimates here would bias models with more reasoning.
+export function readVisibleBatch(directory, id, steps) {
+  return withStepQuery(directory, id, query => {
+    let tokens = 0, elapsed = 0, count = 0;
+    for (const step of steps) {
+      const sample = stepTimes(query, id, step);
+      if (!sample || sample.estimated || !(sample.tokens > 0 && sample.elapsed > 0)) continue;
+      tokens += sample.tokens;
+      elapsed += sample.elapsed;
+      count++;
+    }
+    return {tokens, elapsed, count};
+  });
+}
+
+// Only read the visible turn's timing metadata. A missing latest row is
+// retried, but must not move the turn's end time back to a previous step.
+export function readTurnTimes(directory, id, { user, first, last, recent }) {
+  return withStepQuery(directory, id, query => {
+    const input = stepTimes(query, id, user);
+    const earliest = stepTimes(query, id, first);
+    const samples = [];
+    let latest;
+    for (const step of recent) {
+      const sample = step === first ? earliest : stepTimes(query, id, step);
+      if (step === last) latest = sample;
+      if (!(sample?.tokens > 0 && sample.elapsed > 0)) continue;
+      samples.push(sample);
+      if (samples.length === windowSize) break;
+    }
+    return {
+      started: input?.started ?? user?.at ?? null,
+      visible: earliest?.visible ?? null,
+      finished: latest?.finished ?? null,
+      ...recentRate(samples),
+      retry: Boolean((first && !earliest) || (last && !latest)),
+    };
+  });
 }

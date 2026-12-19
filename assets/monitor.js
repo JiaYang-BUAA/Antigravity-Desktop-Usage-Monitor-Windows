@@ -8,6 +8,18 @@
   const defaults = {language: "zh", minimal: false, countdown: false, refreshSeconds: 60, textTone: "default", autoUpdate: true, lowQuotaAlert: false, selected: ["weekRemaining", "totalTokens"]};
 
   const labels = {
+    sampledSpeed: ["可见输出速度", "Visible output speed"],
+    samples: ["有效步骤", "Valid steps"],
+    sampleHint: ["仅使用本时段有可见生成时间且输出分项可核对的步骤。非思考输出总量除以可见时长之和。", "Response tokens divided by visible generation time across verified steps for this model and date range."],
+    combined: ["综合", "All"], main: ["主 Agent", "Main"], children: ["子 Agent", "Agents"],
+    agentView: ["会话统计范围", "Session scope"],
+    noAgents: ["未记录到关联的子任务", "No linked agents recorded"],
+    creditSpent: ["今日点数消耗", "Credits used today"],
+    creditChange: ["最近点数变化", "Last credit change"],
+    creditDays: ["点数记录 · 近 31 天", "Credits · last 31 days"],
+    creditRise: ["余额回升或记录冲突，无法估算", "Balance rose or samples conflict"],
+    creditSince: ["从首次读数起估算", "Estimated from the first reading"],
+    creditWait: ["等待下一次余额读数", "Waiting for another reading"],
     lastOutputSpeed: ["输出速度", "Output speed"],
     turnOutputSpeed: ["综合速度", "Turn average"],
     firstTokenLatency: ["首字延迟", "First response"],
@@ -69,7 +81,20 @@
     trendRate: ["近一小时平均消耗", "Last-hour average usage"],
     trendRateUnit: [" 个百分点/小时", " pp/hour"],
     trendRateUnknown: ["连续采样不足", "Insufficient continuous samples"],
-    weeklyStats: ["近 7 天用量统计", "Usage charts · 7 days"],
+    usageStats: ["用量统计", "Usage statistics"], activeDays: ["活跃天数", "Active days"],
+    peakHour: ["高峰时段", "Busiest hour"], dailyMean: ["活跃日均", "Per active day"],
+    peakHint: ["按本地小时累计 Token，显示用量最多的时段", "Local hour with the most tokens across this period"],
+    rankModels: ["模型用量排行", "Tokens by model"], rankSessions: ["会话用量排行", "Tokens by conversation"],
+    projectModels: ["项目 → 模型", "Projects → models"], modelMissing: ["未标注模型", "Unknown model"],
+    sessionMissing: ["未命名会话", "Untitled conversation"], childTask: ["子任务", "Subtask"],
+    filterTip: ["点击模型筛选用量图表和会话", "Select a model to filter usage and conversations"],
+    logOnly: ["仅统计可读取的会话日志", "Available conversation logs only"],
+    archiveOnly: ["仅有归档，无法归属会话或模型", "Archive only. No conversation or model details available."],
+    logGap: ["归档与可读日志有差异，排行按日志计算", "Archive and logs differ. Rankings use readable logs."],
+    backRange: ["返回原时段", "Back to previous range"], clearModel: ["全部模型", "All models"],
+    prevDays: ["更早", "Earlier"], nextDays: ["更晚", "Later"], moreRows: ["展开其余", "Show more"],
+    inspectPeriod: ["点击查看对应时段的会话", "Select a period to see its conversations"],
+    byHour: ["每小时 Token", "Hourly tokens"], byWeek: ["每周 Token", "Weekly tokens"], byMonth: ["每月 Token", "Monthly tokens"],
     hourlyActivity: ["小时活跃度", "Hourly activity"], dailyTokens: ["每日 Token", "Daily tokens"],
     tokenBreakdown: ["Token 构成", "Token breakdown"], dailyCache: ["缓存命中率", "Cache hit rate"],
     cachedInput: ["缓存输入", "Cached input"], uncachedInput: ["未缓存输入", "Uncached input"], statsOutput: ["输出", "Output"],
@@ -89,6 +114,8 @@
   };
 
   const shortLabels = {
+    creditSpent: ["点数消耗", "Used"], creditChange: ["变动", "Change"],
+    combined: ["合计", "All"], main: ["主", "Main"], children: ["子", "Sub"],
     lastOutputSpeed: ["速度", "Speed"],
     turnOutputSpeed: ["均速", "Avg"], firstTokenLatency: ["首字", "First"],
     currentStreak: ["连续", "Streak"], longestStreak: ["最长", "Best"],
@@ -164,6 +191,11 @@
     ".stack { display:grid; gap:9px; }",
     ".section { padding:8px 9px; border:1px solid var(--edge); border-radius:var(--radius-lg,8px); background:var(--bg); min-width:0; }",
     ".section.usage { --card-accent:var(--usage-blue); } .section.quota { --card-accent:var(--quota-teal); }",
+    ".agent-views { display:flex; gap:2px; margin:3px 0 5px; }",
+    ".agent-views .range { flex:1 1 auto; min-width:0; padding:2px 3px; min-height:24px; font-size:11.5px; white-space:nowrap; }",
+    ".agent-views .range[aria-pressed=true] { background:color-mix(in srgb,var(--usage-blue) 15%,var(--bg)); color:var(--usage-blue); }",
+    ".credit-days { font-size:11.5px; color:var(--quiet); margin:5px 0; } .credit-days .data-scroll { max-height:140px; overflow:auto; }",
+    ".credit-days .line { padding-block:2px; } .credit-days .line span:last-child { color:var(--gray); }",
     ".section.local { --card-accent:var(--local-gold); } .section.activity { --card-accent:var(--activity-coral); }",
     ".section:is(.usage,.quota,.local,.activity) { background:color-mix(in srgb,var(--card-accent) 10%,var(--bg)); border-color:color-mix(in srgb,var(--card-accent) 29%,var(--bg)); }",
     ".section-head { color:color-mix(in srgb,var(--card-accent,var(--ink)) 84%,var(--ink)); }",
@@ -213,7 +245,6 @@
     ".theme[data-dark] .stats-card { --missing-fill:#34323e; --missing-line:#504b5e; }",
     ".stats-controls { margin:2px 0 6px; border-bottom:1px solid var(--edge); padding-bottom:4px; gap:4px; }",
     ".stats-controls .range { border-radius:6px; padding-inline:6px; font-size:11.5px; }",
-    ".stats-plot { min-height:180px; }",
     ".stats-heatmap { display:grid; grid-template-columns:35px repeat(24,minmax(0,1fr)); gap:2px; align-items:center; font-size:10px; margin-top:6px; }",
     ".stats-heatmap .muted { font-size:inherit; }",
     ".stat-hour,.heat-key i { background:color-mix(in srgb,var(--stats-cache) var(--strength,0%),var(--hover)); }",
@@ -239,6 +270,24 @@
     ".stat-parts dt { display:flex; align-items:center; gap:6px; } .stat-parts dd { margin:0; text-align:end; }",
     ".stat-parts i { width:8px; height:8px; border-radius:2px; }",
     ".stat-point-detail { min-height:17px; overflow-wrap:anywhere; margin-top:5px; }",
+    ".stats-kpi { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:5px; margin:9px 0; }",
+    ".stats-kpi strong { display:block; font-size:13px; font-weight:var(--semibold); color:var(--ink); overflow-wrap:anywhere; }",
+    ".stats-pager { display:flex; align-items:center; gap:4px; flex-wrap:wrap; margin-block:4px; }",
+    ".stats-pager .range { min-height:22px; padding-inline:5px; font-size:11px; } .stats-pager button:disabled { opacity:.48; cursor:auto; }",
+    ".stats-pager .muted { margin-right:auto; overflow-wrap:anywhere; }",
+    ".stats-filter { display:flex; align-items:center; gap:5px; font-size:11.5px; margin-bottom:4px; overflow-wrap:anywhere; }",
+    ".stats-filter .range { flex:none; padding:1px 6px; min-height:22px; }",
+    ".rank-row { display:grid; width:100%; grid-template-columns:minmax(0,1fr) auto; gap:3px 9px; text-align:start; font-size:12px; align-items:center; border:0; padding:5px 4px; border-radius:5px; background:transparent; }",
+    ".rank-name { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; } .rank-row .row-value { font-variant-numeric:tabular-nums; }",
+    ".rank-row[aria-pressed=true] { background:var(--tab-fill); } .rank-row .track { grid-column:1/-1; margin:0; height:4px; --bar:var(--usage-blue); }",
+    ".rank-row .muted { grid-column:1/-1; overflow-wrap:anywhere; font-size:11px; } .rank-row + div.rank-row { border-top:1px solid var(--edge); }",
+    ".project-split { grid-column:1/-1; display:flex; gap:1px; height:5px; border-radius:4px; overflow:hidden; }",
+    ".rank-row .project-label { display:inline-flex; gap:4px; align-items:center; margin-inline-end:9px; max-width:100%; } .project-label i { flex:none; width:6px; height:6px; border-radius:2px; }",
+    ".stats-card .stat-day { padding-inline:0; position:relative; } .stat-day .stat-date { position:absolute; left:50%; transform:translateX(-50%); bottom:0; }",
+    ".stat-day:first-child .stat-date { left:0; transform:none; } .stat-day:last-child .stat-date { left:auto; right:0; transform:none; } .stat-bar-track { margin-bottom:17px; }",
+    ".stats-card .stat-cache .stat-day { align-items:stretch; } .stats-card .stat-day:only-child .stat-date { right:0; left:0; text-align:center; }",
+    ".stats-card .stat-hour[data-future] { cursor:default; }",
+    "@media (max-width:410px) { .stats-kpi { grid-template-columns:repeat(2,minmax(0,1fr)); } }",
     "details { margin-top:5px; } summary { cursor:pointer; color:var(--gray); min-height:24px; padding-top:2px; }",
     ".data-scroll { max-height:180px; overflow:auto; }",
     "table { width:100%; font-size:11.5px; border-collapse:collapse; }",
@@ -293,6 +342,9 @@
   let settings = loadSettings();
   let opened = false;
   let activeTab = "overview";
+  let agentView = initialAgentView(settings);
+  let overviewStructure = null;
+  let summaryStructure = null;
   let rangeDays = 7;
   let customOpen = false;
   let customDates = null;
@@ -300,6 +352,10 @@
   let trendSelection = null;
   let usageChart = "hourlyActivity";
   let selectedHour = "0";
+  let heatPage = 0;
+  let selectedBar = null;
+  let modelFilter = null;
+  const priorPeriods = [];
   let mountPosition = null;
   let lastSummary = null;
   let lastBody = null;
@@ -442,10 +498,15 @@
   }
 
   const metricHints = {
+    creditSpent:["同一账号今日首次有效余额减去最近余额，包含其他设备。缺少第二次读数或余额回升时留空。","First minus latest balance for this account today, including other devices. Requires two observations and no increases."],
+    creditChange:["最近两次不同余额的差额。增加为正，减少为负。","Change between the last two distinct observed balances, including top-ups."],
+    childTurn:["本轮子任务的输出总量除以子任务活动时长。并行重叠的时间只计一次。","Turn output across agents divided by their active time. Overlapping intervals count once."],
+    combinedTurn:["本轮主任务与子任务的输出之和除以主任务实际用时，包含工具等待。","Main and agent output divided by the main turn's wall time, including tools."],
+    childFirst:["本轮最近活跃子任务的首字延迟。","First response for the most recently active agent in this turn."],
     totalTokens:["本会话已记录的输入和输出之和，输入包含缓存读取。","Recorded input (including cached reads) plus output in this chat."],
     lastTokens:["上一次已完成回答的输入和输出总量。包含中间模型调用。","Input and output across all model calls in the last completed reply."],
-    lastOutputSpeed:["最近完成的模型步骤中，非思考输出 Token ÷ 首次可见至生成结束的秒数。短于 1 秒不估算。","Latest completed model step. Response tokens excluding thinking, divided by seconds from first visible output to generation end. Requires at least 1 s."],
-    legacySpeed:["旧日志缺少分项，按最近一次模型步骤的总输出和完整耗时估算。","Older log. Estimated from total output and full model step duration."],
+    lastOutputSpeed:["本轮同一模型最近 5 个有效步骤的非思考输出 Token 总数 ÷ 可见生成总时长。累计满 0.5 秒更新，样本不足时保留本轮最近值。","Response tokens excluding thinking divided by visible generation time across up to 5 recent steps for this model and turn. Updates after 0.5 s of samples, otherwise keeps the last valid rate."],
+    legacySpeed:["旧日志缺少分项，按本轮同一模型最近 5 个有效步骤的总输出和完整耗时估算。累计满 0.5 秒更新。","Older log. Total output divided by full duration for up to 5 recent steps of this model and turn. Requires 0.5 s of samples."],
     turnOutputSpeed:["本轮已记录输出（含思考）÷ 整轮耗时。工具执行和等待也计时。","Recorded turn output including thinking, divided by elapsed time including tools and waits."],
     firstTokenLatency:["从发送到首个模型步骤首次可见的估算时间，可能早于最终正文。缺少时间戳时留空。","Estimated time to the first visible model step after input. This can precede the final reply. Requires visibility timestamps."],
     cacheRate:["本会话缓存读取 ÷ 全部输入，分项不完整时不计算。","Cached reads divided by total input in this chat. Requires complete counts."],
@@ -469,11 +530,19 @@
     creditBalance:["客户端返回的 Google AI 点数余额，与模型额度分开计算。","Remaining Google AI credits, separate from model quotas."],
   };
   function metricTitle(entry) {
-    let id = entry.id;
+    let id = entry.metricId || entry.id;
     if (id.startsWith("bucket:")) id = "bucket";
     if (id.startsWith("reset:")) id = "resetEta";
-    if (id === "lastOutputSpeed" && snapshot.session?.outputSpeedEstimated) id = "legacySpeed";
-    const hint = metricHints[id]?.[settings.language === "en" ? 1 : 0];
+    if (id === "lastOutputSpeed" && entry.estimated) id = "legacySpeed";
+    if (id === "turnOutputSpeed" && entry.scope !== "main") id = entry.scope === "children" ? "childTurn" : "combinedTurn";
+    if (id === "firstTokenLatency" && entry.scope === "children") id = "childFirst";
+    const en = settings.language === "en";
+    let hint = metricHints[id]?.[en ? 1 : 0];
+    if (entry.metricId === "lastOutputSpeed" && entry.scope !== "main") {
+      hint = (entry.scope === "children" ? (en ? "Most recent active agent. " : "取本轮最近活跃的子任务。")
+        : (en ? "Most recent valid main or agent sample. " : "取本轮主任务或子任务最近的有效样本。")) + hint;
+    }
+    if (entry.note) hint = entry.note + (hint ? "\n" + hint : "");
     const value = finite(entry.fullValue) ? entry.fullValue.toLocaleString(locale()) : entry.value;
     return (entry.fullLabel || entry.label) + (entry.resetAt || entry.live ? "" : " · " + value) + (hint ? "\n" + hint : "");
   }
@@ -482,8 +551,24 @@
     return {id, label: t(id), shortLabel: t(id, true), value, fullValue};
   }
 
-  function sessionMetrics() {
-    const session = snapshot.session || {};
+  function initialAgentView(options) {
+    // Existing pins keep their original (main conversation) meaning.
+    for (const id of options.selected) {
+      if (id.startsWith("combined:")) return "combined";
+      if (id.startsWith("children:")) return "children";
+      if (["totalTokens","lastTokens","lastOutputSpeed","turnOutputSpeed","firstTokenLatency",
+        "cacheRate","lastCacheRate","executionMs","compactions","inputTokens","outputTokens","cacheReadTokens"].includes(id))
+        return "main";
+    }
+    return "combined";
+  }
+
+  function scopedSession(scope) {
+    return snapshot.session?.agents?.[scope] ?? (scope === "children" ? null : snapshot.session);
+  }
+
+  function sessionMetrics(scope) {
+    const session = scopedSession(scope) || {};
     const approximation = session.executionEstimated ? "≈ " : "";
     return [
       metric("totalTokens", tokens(session.totalTokens), session.totalTokens),
@@ -499,7 +584,20 @@
       metric("inputTokens", tokens(session.inputTokens), session.inputTokens),
       metric("outputTokens", tokens(session.outputTokens), session.outputTokens),
       metric("cacheReadTokens", tokens(session.cacheReadTokens), session.cacheReadTokens),
-    ];
+    ].map(item => {
+      const total = item.id === "totalTokens";
+      const label = total && scope !== "main" ? (settings.language === "en" ? "Total tokens" : "累计 Token") : item.label;
+      let shortLabel = item.shortLabel;
+      if (scope !== "main") {
+        shortLabel = total ? (scope === "children" ? (settings.language === "en" ? "Agents" : "子任务") : t(scope,true))
+          : t(scope,true) + " " + shortLabel;
+      } else if (settings.selected.includes("combined:" + item.id) || settings.selected.includes("children:" + item.id)) {
+        shortLabel = t("main",true) + " " + shortLabel;
+      }
+      return {...item, label, shortLabel, scope, metricId:item.id, fullLabel:t(scope) + " · " + label,
+        estimated:item.id === "lastOutputSpeed" && session.outputSpeedEstimated,
+        id:scope === "main" ? item.id : scope + ":" + item.id};
+    });
   }
 
   function localMetrics() {
@@ -528,6 +626,7 @@
   function bucketMetric(group, bucket) {
     return {
       id: "bucket:" + bucket.id,
+      remaining:bucket.remaining,
       label: bucketName(bucket),
       fullLabel: groupName(group) + " " + bucketName(bucket),
       shortLabel: groupName(group, true) + " " + bucketName(bucket, true),
@@ -550,15 +649,55 @@
     const extras = [];
     const current = snapshot.quota;
     if (typeof current?.plan === "string" && current.plan.trim()) extras.push(metric("plan", current.plan));
-    if (finite(current?.creditBalance)) extras.push(metric("creditBalance", current.creditBalance.toLocaleString(locale())));
+    if (finite(current?.creditBalance) || settings.selected.some(id => id.startsWith("credit"))) {
+      const credits = current?.credits;
+      const spent = credits?.spent;
+      const change = credits?.delta;
+      const since = credits?.uncertain ? t("creditRise") : finite(spent)
+        ? t("creditSince") + " · " + time(credits.first,false) : t("creditWait");
+      extras.push(metric("creditBalance", finite(current?.creditBalance) ? current.creditBalance.toLocaleString(locale()) : "--"),
+        {...metric("creditSpent", finite(spent) ? "≈ " + spent.toLocaleString(locale()) : "--"), note:since},
+        {...metric("creditChange", finite(change) ? (change > 0 ? "+" : "") + change.toLocaleString(locale()) : "--"),
+          note:credits?.changedAt ? time(credits.changedAt) : ""});
+    }
     return extras;
   }
 
   function catalog() {
     return [
-      ...quotaMetrics(), ...sessionMetrics(), ...localMetrics(), ...quotaExtras(),
+      ...quotaMetrics(), ...["main","combined","children"].flatMap(sessionMetrics), ...localMetrics(), ...quotaExtras(),
       ...groups().flatMap(group => group.buckets.flatMap(bucket => [bucketMetric(group, bucket), bucketResetMetric(group, bucket)])),
     ];
+  }
+
+  // Chromium dismisses a tooltip when its title changes. Hold only that
+  // title until pointer exit, while updating numbers and accessible text.
+  const heldHints = new WeakMap();
+  shadow.addEventListener("pointerover", event => {
+    const node = event.target.closest?.(".item,.row");
+    if (node && event.pointerType !== "touch" && !heldHints.has(node)) heldHints.set(node,node.title);
+  });
+  shadow.addEventListener("pointerout", event => {
+    const node = event.target.closest?.(".item,.row");
+    if (!node || !heldHints.has(node) || node.contains(event.relatedTarget)) return;
+    node.title = heldHints.get(node);
+    heldHints.delete(node);
+  });
+
+  function updateMetric(node, entry, value) {
+    const hint = metricTitle(entry);
+    if (heldHints.has(node)) heldHints.set(node,hint);
+    else if (node.title !== hint) node.title = hint;
+    const input = node.querySelector("input");
+    if (input) {
+      if (input.getAttribute("aria-description") !== hint) input.setAttribute("aria-description",hint);
+      input.checked = settings.selected.includes(entry.id);
+    }
+    if (value.textContent !== entry.value) value.textContent = entry.value;
+    if (entry.resetAt) value.dataset.resetAt = String(entry.resetAt);
+    else delete value.dataset.resetAt;
+    if (entry.live) value.dataset.liveSpeed = entry.scope;
+    else delete value.dataset.liveSpeed;
   }
 
   function row(entry, timestamp) {
@@ -571,11 +710,8 @@
     label.append(input, element("span", "row-text", entry.label));
     if (entry.fullLabel) input.setAttribute("aria-label", entry.fullLabel);
     const value = element("span", "row-value", entry.value);
-    if (entry.resetAt) value.dataset.resetAt = String(entry.resetAt);
-    node.title = metricTitle(entry);
-    input.setAttribute("aria-description",node.title);
-    if (entry.live) value.dataset.liveSpeed = "";
     node.append(label);
+    updateMetric(node,entry,value);
     if (timestamp) {
       const dates = element("span", "time-values");
       const scheduled = element("span", "timestamp", timestamp);
@@ -631,35 +767,40 @@
     const metrics = new Map(catalog().map(entry => [entry.id, entry]));
     const items = settings.selected.map(id => metrics.get(id)).filter(Boolean).slice(0, settings.minimal ? 14 : 8);
     const failed = snapshot.quota?.stale === true && settings.selected.some(id =>
-      /Remaining$|^(bucket:|reset|plan$|creditBalance$)/.test(id));
+      /Remaining$|^(bucket:|reset|plan$|credit)/.test(id));
     const warning = failed ? t(snapshot.quota.readAt ? "stale" : "unavailable") : null;
     const notice = quotaNotice();
     const signature = JSON.stringify([settings.language, settings.minimal, warning, notice, items, snapshot.session?.outputSpeedEstimated]);
     if (signature === lastSummary) return;
     lastSummary = signature;
-    summary.replaceChildren(...items.map(item => {
-      const cell = element("span", "item");
-      if (!settings.minimal) cell.append(element("span", "", item.shortLabel || item.label));
-      const value = element("strong", "", item.value);
-      if (item.resetAt) value.dataset.resetAt = String(item.resetAt);
-      cell.append(value);
-      cell.title = metricTitle(item);
-      if (item.live) value.dataset.liveSpeed = "";
-      return cell;
-    }));
-    if (!items.length) summary.append(element("span", "", t("noMetrics")));
-    if (notice) {
-      const label = element("span", "item warning", notice);
-      label.setAttribute("role", "status");
-      summary.prepend(label);
+    const layout = JSON.stringify([settings.language, settings.minimal, warning, notice,
+      items.map(item => [item.id,item.shortLabel || item.label])]);
+    if (layout !== summaryStructure) {
+      summaryStructure = layout;
+      summary.replaceChildren(...items.map(item => {
+        const cell = element("span", "item");
+        if (!settings.minimal) cell.append(element("span", "", item.shortLabel || item.label));
+        const value = element("strong");
+        cell.append(value);
+        updateMetric(cell,item,value);
+        return cell;
+      }));
+      if (!items.length) summary.append(element("span", "", t("noMetrics")));
+      if (notice) {
+        const label = element("span", "item warning", notice);
+        label.setAttribute("role", "status");
+        summary.prepend(label);
+      }
+      if (warning) {
+        const label = element("span", "warning", "!\u00a0");
+        label.setAttribute("aria-label", warning);
+        label.title = warning;
+        summary.prepend(label);
+      }
+      trigger.title = t("monitor") + (warning ? " · " + warning : "");
+    } else {
+      summary.querySelectorAll("strong").forEach((value,i) => updateMetric(value.parentElement,items[i],value));
     }
-    if (warning) {
-      const label = element("span", "warning", "!\u00a0");
-      label.setAttribute("aria-label", warning);
-      label.title = warning;
-      summary.prepend(label); // Keep the warning before any inline ellipsis.
-    }
-    trigger.title = t("monitor") + (warning ? " · " + warning : "");
     trigger.setAttribute("aria-label", t("monitor") + (items.length ? " · " +
       items.map(item => (item.fullLabel || item.label) + " " + item.value).join(" · ") : "") +
       (warning ? " · " + warning : ""));
@@ -743,9 +884,22 @@
     const stack = element("div", "stack");
     const sessionCard = section(t("session"));
     sessionCard.classList.add("usage");
+    const selector = element("div","agent-views");
+    selector.setAttribute("role","group");
+    selector.setAttribute("aria-label",t("agentView"));
+    for (const scope of ["combined","main","children"]) {
+      const count = snapshot.session?.agents?.count;
+      const option = element("button","range",t(scope) + (scope === "children" && count ? " " + count : ""));
+      option.type = "button";
+      option.dataset.agentView = scope;
+      option.setAttribute("aria-pressed",String(scope === agentView));
+      selector.append(option);
+    }
+    sessionCard.append(selector);
     if (!snapshot.session) sessionCard.append(element("p", "muted", t("noSession")));
-    if (snapshot.session?.partial) sessionCard.append(element("p", "muted", t("partial")));
-    sessionCard.append(...sessionMetrics().map(entry => row(entry)));
+    else if (!scopedSession(agentView)) sessionCard.append(element("p", "muted", t("noAgents")));
+    else if (scopedSession(agentView).partial) sessionCard.append(element("p", "muted", t("partial")));
+    sessionCard.append(...sessionMetrics(agentView).map(entry => row(entry)));
     const localCard = section(t("local"));
     localCard.classList.add("local");
     if (snapshot.totals?.archiveError) localCard.append(element("p", "muted", t("archiveError")));
@@ -772,6 +926,21 @@
     const selectedGroup = activeGroup();
     quotaCard.append(element("p", "subhead", model ? t("model") + " · " + model : t("modelUnknown")));
     quotaCard.append(...[...quotaMetrics(), ...quotaExtras()].map(entry => row(entry)));
+    const credits = snapshot.quota?.credits;
+    if (credits?.days?.length) {
+      const details = element("details","credit-days");
+      details.dataset.detail = "credits";
+      const history = element("div","data-scroll");
+      for (const day of [...credits.days].reverse()) {
+        const line = element("div","line");
+        const spent = finite(day.spent) ? "≈ " + day.spent.toLocaleString(locale()) : "--";
+        line.title = day.uncertain ? t("creditRise") : finite(day.spent) ? t("creditSince") : t("creditWait");
+        line.append(element("span","",time(day.first)),element("span","",spent));
+        history.append(line);
+      }
+      details.append(element("summary","",t("creditDays")),element("p","caption",t("creditSince")),history);
+      quotaCard.append(details);
+    }
 
     for (const group of groups()) {
       const card = element("div", "group" + (group === selectedGroup ? " active" : ""));
@@ -791,7 +960,7 @@
       }
       quotaCard.append(card);
     }
-    if (snapshot.quota?.readAt) quotaCard.append(element("p", "caption", t("updated") + " · " + time(snapshot.quota.readAt)));
+    if (snapshot.quota?.readAt) quotaCard.append(element("p", "caption last-sync", t("updated") + " · " + time(snapshot.quota.readAt)));
     const previous = snapshot.quota?.previousReading;
     if (previous?.groups?.length) {
       const details = element("details");
@@ -918,6 +1087,85 @@
       bars.set(time, (bars.get(time) ?? 0) + value);
     }
     return [...bars];
+  }
+
+  // Stable exclusive bounds for the worker. The right edge stays constant
+  // through the day, so idle windows do not request the same details again.
+  function statsRange(now = Date.now()) {
+    const {start, end} = historyPeriod(rangeDays, customDates, [], now);
+    return {start:rangeDays === 0 ? 0 : start, end:localDay(end, 1)};
+  }
+
+  function analyticsForRange(archive, breakdown, bounds, model) {
+    const ready = breakdown?.start === bounds.start && breakdown?.end === bounds.end;
+    const rows = ready ? breakdown.rows : [];
+    const fits = row => (row.model || "") === model;
+    const records = model === null ? archive : ready ? (breakdown.hours ?? []).filter(fits).sort((a,b) => a.time - b.time) : [];
+    return {ready, rows, records, filtered:model === null ? rows : rows.filter(fits)};
+  }
+
+  function bucketEnd(at, {span, end}) {
+    const date = new Date(at);
+    const next = span === 1 ? at + 3600000 : span > 371 ? +new Date(date.getFullYear(), date.getMonth() + 1, 1)
+      : localDay(at, span > 60 ? 7 : 1);
+    return Math.min(next, localDay(end, 1));
+  }
+
+  function timeBuckets(records, period) {
+    const rows = [];
+    const {start, end} = period;
+    // A custom range can span decades. Group before allocating any rows.
+    for (let day = start; day <= end; ) {
+      const until = bucketEnd(day, period);
+      rows.push({day, until, records:[]});
+      day = until;
+    }
+    let index = 0;
+    for (const record of records) {
+      if (!finite(record.time) || record.time < start || record.time > end) continue;
+      while (record.time >= rows[index].until) index++;
+      rows[index].records.push(record);
+    }
+    return rows;
+  }
+
+  function usageHighlights(records) {
+    const hours = Array(24).fill(0);
+    const active = new Set();
+    let total = null;
+    for (const {time, total:value} of records) {
+      if (!finite(value)) continue;
+      total = (total ?? 0) + value;
+      if (!value) continue;
+      active.add(localDay(time));
+      hours[new Date(time).getHours()] += value;
+    }
+    const peak = active.size ? hours.indexOf(Math.max(...hours)) : null;
+    return {total, days:active.size, peak, mean:active.size ? total / active.size : null};
+  }
+
+  function ranked(rows, key) {
+    const grouped = new Map();
+    for (const row of rows) {
+      if (!finite(row.total)) continue;
+      const id = row[key] || "";
+      if (!grouped.has(id)) grouped.set(id, {id, total:0, records:[]});
+      const item = grouped.get(id);
+      item.total += row.total;
+      item.records.push(row);
+    }
+    return [...grouped.values()].sort((a,b) => b.total - a.total);
+  }
+
+  function cacheShare(records) {
+    const input = sumStatField(records, "input");
+    const cache = sumStatField(records, "cache");
+    return finite(input) && finite(cache) && input + cache > 0 ? cache / (input + cache) : null;
+  }
+
+  function sumStatField(records, field) {
+    if (!records.length || records.some(record => !finite(record[field]))) return null;
+    return records.reduce((sum, record) => sum + record[field], 0);
   }
 
   const chartDrawers = new WeakMap();
@@ -1070,16 +1318,17 @@
       return {xMin, xMax, getX, getY, end};
     }
     context.fillStyle = color("--usage-blue");
+    const positions = [];
     for (const point of points) {
-      const date = new Date(point[0]);
-      const next = span === 1 ? point[0] + 3600000 : span > 371 ? +new Date(date.getFullYear(), date.getMonth() + 1, 1)
-        : localDay(point[0], span > 60 ? 7 : 1);
-      const slot = getX(Math.min(next, axisEnd)) - getX(point[0]);
+      const next = bucketEnd(point[0], {end, span});
+      const slot = getX(next) - getX(point[0]);
       const width = Math.max(1, Math.min(22, slot * .75));
       const x = Math.min(xMax - width, getX(point[0]) + Math.max(0, (slot - width) / 2));
       const y = getY(point[1]);
       context.fillRect(x, y, width, yMax - y);
+      positions.push([getX(point[0]), getX(next)]);
     }
+    return positions;
   }
 
   function chart(card, points, period, bucket, expanded) {
@@ -1150,7 +1399,42 @@
     } else {
       card.append(canvas);
       const bars = trendBars(points, period);
-      watchChart(canvas, (ctx, width, height) => drawChart(ctx, width, height, bars, period, false));
+      const hint = element("div", "muted stat-point-detail", span > 1 ? t("inspectPeriod") : t("inspectHours"));
+      card.append(hint);
+      let positions = [];
+      let index = bars.findIndex(([at]) => at === selectedBar);
+      if (index < 0) index = bars.length - 1;
+      function inspectBar(i, open = false) {
+        index = i;
+        const [at, value] = bars[i];
+        selectedBar = at;
+        const until = bucketEnd(at, period);
+        hint.textContent = bucketCaption(at, until, period) + " · " + value.toLocaleString(locale()) + " Token";
+        canvas.setAttribute("aria-valuenow", String(i + 1));
+        canvas.setAttribute("aria-valuetext", hint.textContent);
+        if (open && span > 1) zoomDates(at, until);
+      }
+      function pointAt(event) {
+        const x = event.clientX - canvas.getBoundingClientRect().left;
+        const i = positions.findIndex(([left, right]) => x >= left && x < right);
+        if (i >= 0) inspectBar(i, event.type === "click");
+      }
+      canvas.tabIndex = 0;
+      canvas.dataset.statPoint = "token-trend";
+      canvas.setAttribute("role", "slider");
+      canvas.setAttribute("aria-valuemin", "1");
+      canvas.setAttribute("aria-valuemax", String(bars.length));
+      canvas.setAttribute("aria-valuenow", String(index + 1));
+      canvas.addEventListener("pointermove", pointAt);
+      canvas.addEventListener("click", pointAt);
+      canvas.addEventListener("focus", () => inspectBar(index));
+      canvas.addEventListener("keydown", event => {
+        const choices = {ArrowLeft:index - 1, ArrowRight:index + 1, Home:0, End:bars.length - 1, Enter:index, " ":index};
+        if (!Object.hasOwn(choices, event.key)) return;
+        event.preventDefault();
+        inspectBar(Math.max(0, Math.min(bars.length - 1, choices[event.key])), event.key === "Enter" || event.key === " ");
+      });
+      watchChart(canvas, (ctx, width, height) => { positions = drawChart(ctx, width, height, bars, period, false); });
     }
 
     const detail = element("details");
@@ -1181,30 +1465,52 @@
     card.append(detail);
   }
 
-  function weeklyRows(now) {
-    const rows = Array.from({length:7}, (_, index) => {
-      const day = new Date(now);
-      day.setHours(0, 0, 0, 0);
-      day.setDate(day.getDate() + index - 6);
-      return {day, hours:Array(24).fill(null), records:[]};
-    });
+  function bucketCaption(day, until, period) {
+    if (period.span === 1) return time(day, false);
+    return dateKey(day) + (until > localDay(day, 1) ? " – " + dateKey(until - 1) : "");
+  }
+
+  function changePeriod(clearModel = true) {
+    heatPage = 0;
+    selectedBar = null;
+    if (clearModel) modelFilter = null;
+    selectedHour = "0";
+    trendSelection = null;
+    render(true);
+    wakeMonitor();
+  }
+
+  function zoomDates(first, until, annual = false) {
+    const day = localDay(first);
+    const last = localDay(until - 1);
+    if (rangeDays === -1 && customDates?.start === day && customDates?.last === last && !annual) return;
+    priorPeriods.push({rangeDays, customDates, modelFilter, usageChart, heatPage, selectedHour});
+    if (priorPeriods.length > 5) priorPeriods.shift();
+    customDates = {start:day, last};
+    customOpen = false;
+    rangeDays = -1;
+    usageChart = day === last ? "hourlyActivity" : "dailyTokens";
+    changePeriod(annual);
+    body.scrollTop = 0;
+    body.querySelector('[data-stat-point="back-range"]')?.focus({preventScroll:true});
+  }
+
+  function heatRows(period, records, page) {
+    const count = Math.min(7, period.span - 7 * page);
+    const rows = Array.from({length:count}, (_, index) => ({
+      day:localDay(period.end, index + 1 - count - page * 7), hours:Array(24).fill(null),
+    }));
     const byDay = new Map(rows.map(row => [+row.day, row]));
-    for (const record of snapshot.stats ?? []) {
-      if (!finite(record.time) || record.time > now) continue;
+    for (const record of records) {
+      if (!finite(record.time) || record.time > period.end) continue;
       const day = new Date(record.time);
       const hour = day.getHours();
       day.setHours(0, 0, 0, 0);
       const row = byDay.get(+day);
       if (!row) continue;
-      row.records.push(record);
       if (finite(record.total)) row.hours[hour] = (row.hours[hour] ?? 0) + record.total;
     }
     return rows;
-  }
-
-  function sumStatField(records, field) {
-    if (!records.length || records.some(record => !finite(record[field]))) return null;
-    return records.reduce((sum, record) => sum + record[field], 0);
   }
 
   function statPoint(css, label, index) {
@@ -1216,7 +1522,23 @@
     return point;
   }
 
-  function renderHeatmap(card, rows, formatDay, now) {
+  function renderHeatmap(card, rows, formatDay, now, period) {
+    if (period.span > 7) {
+      const pager = element("div", "stats-pager");
+      pager.append(element("span", "muted", dateKey(rows[0].day) + " – " + dateKey(rows.at(-1).day)));
+      for (const [name, offset] of [["prevDays", 1], ["nextDays", -1]]) {
+        const button = statPoint("range", t(name), name);
+        button.textContent = t(name);
+        button.disabled = heatPage + offset < 0 || (heatPage + offset) * 7 >= period.span;
+        button.addEventListener("click", () => {
+          heatPage += offset;
+          selectedHour = "0";
+          render(true);
+        });
+        pager.append(button);
+      }
+      card.append(pager);
+    }
     const grid = element("div", "stats-heatmap");
     grid.append(element("span"));
     for (let hour = 0; hour < 24; hour++) {
@@ -1233,6 +1555,7 @@
         const label = day + " " + String(hour).padStart(2, "0") + ":00 · " +
           (finite(value) ? tokens(value) + " Token" : t(future ? "futureHour" : "noPoint"));
         const point = statPoint("stat-hour", label, index * 24 + hour);
+        if (!future && period.span > 1) point.dataset.openDay = String(row.day);
         point.tabIndex = point.dataset.statPoint === selectedHour ? 0 : -1;
         if (finite(value)) point.style.setProperty("--strength", (value ? 25 + 75 * Math.sqrt(value / highest) : 8) + "%");
         else point.setAttribute(future ? "data-future" : "data-empty", "");
@@ -1254,22 +1577,40 @@
     return key;
   }
 
-  function renderDailyTokens(card, rows, formatDay) {
+  function dayColumn(container, rows, index, period, text) {
+    const {day, until} = rows[index];
+    const point = statPoint("stat-day", bucketCaption(day, until, period) + " · " + text, index);
+    if (period.span > 1) {
+      point.dataset.openDay = String(day);
+      point.dataset.openEnd = String(until);
+    }
+    const last = rows.length - 1;
+    const step = Math.ceil(last / 6);
+    if (index === 0 || index === last || (index % step === 0 && last - index >= step)) {
+      const date = new Date(day);
+      point.append(element("span", "stat-date", period.span === 1 ? date.getHours() + "h" :
+        period.span > 371 ? String(date.getFullYear()).slice(-2) + "/" + (date.getMonth() + 1) :
+          (date.getMonth() + 1) + "/" + date.getDate()));
+    }
+    container.append(point);
+    return point;
+  }
+
+  function renderDailyTokens(card, rows, period) {
     const totals = rows.map(row => sumStatField(row.records.filter(record => finite(record.total)), "total"));
     const high = Math.max(1, ...totals.map(total => total ?? 0));
     const columns = element("div", "stat-days");
-    for (const [index, row] of rows.entries()) {
-      const date = formatDay(row.day);
+    columns.style.gridTemplateColumns = "repeat(" + rows.length + ",minmax(0,1fr))";
+    for (const index of rows.keys()) {
       const value = totals[index];
-      const point = statPoint("stat-day", date + " · " + (finite(value) ? tokens(value) + " Token" : t("noPoint")), index);
+      const point = dayColumn(columns, rows, index, period, finite(value) ? tokens(value) + " Token" : t("noPoint"));
       const track = element("span", "stat-bar-track");
       track.setAttribute("aria-hidden", "true");
       const bar = element("span", "stat-bar");
       bar.style.height = (finite(value) ? value / high * 100 : 0) + "%";
       bar.toggleAttribute("data-empty", !finite(value));
       track.append(bar);
-      point.append(track, element("span", "stat-date", date));
-      columns.append(point);
+      point.append(track);
     }
     card.append(columns);
   }
@@ -1304,22 +1645,15 @@
     card.append(legend);
   }
 
-  function renderDailyCache(card, rows, formatDay) {
-    const shares = rows.map(({records}) => {
-      const input = sumStatField(records, "input");
-      const cache = sumStatField(records, "cache");
-      return finite(input) && finite(cache) && input + cache > 0 ? cache / (input + cache) : null;
-    });
+  function renderDailyCache(card, rows, period) {
+    const shares = rows.map(({records}) => cacheShare(records));
     const plot = element("div", "stat-cache");
     const canvas = element("canvas");
     canvas.setAttribute("aria-hidden", "true");
     const days = element("div", "stat-days");
-    for (const [index, row] of rows.entries()) {
-      const date = formatDay(row.day);
-      const share = shares[index];
-      const point = statPoint("stat-day", date + " · " + (share === null ? t("noPoint") : percent(share * 100)), index);
-      point.append(element("span", "stat-date", date));
-      days.append(point);
+    days.style.gridTemplateColumns = "repeat(" + rows.length + ",minmax(0,1fr))";
+    for (const [index, share] of shares.entries()) {
+      dayColumn(days, rows, index, period, share === null ? t("noPoint") : percent(share * 100));
     }
     plot.append(canvas, days);
     card.append(plot);
@@ -1352,14 +1686,54 @@
     });
   }
 
-  function renderUsageStats() {
-    const card = section(t("weeklyStats"));
+  function prettyModel(id) {
+    if (!id) return t("modelMissing");
+    return id.replace(/^(claude-(?:sonnet|opus|haiku)|gemini|gpt)-(\d+)-(\d+)(?=-[a-z]|$)/i, "$1-$2.$3")
+      .replace(/[-_]+/g, " ").replace(/\bxhigh\b/gi, "Extra High")
+      .replace(/\b[a-z]/g, c => c.toUpperCase()).replace(/\bGpt\b/g, "GPT");
+  }
+
+  function modelButton() {
+    const reset = statPoint("range", t("clearModel"), "clear-model");
+    reset.textContent = t("clearModel") + " ×";
+    reset.addEventListener("click", () => { modelFilter = null; render(true); wakeMonitor(); });
+    return reset;
+  }
+
+  function renderHighlights(card, period, records) {
+    if (modelFilter !== null) {
+      const filter = element("div", "stats-filter");
+      filter.append(prettyModel(modelFilter), modelButton());
+      card.append(filter);
+    }
+    const {total, days, peak, mean} = usageHighlights(records);
+    const summary = element("div", "stats-kpi");
+    const hour = h => String(h % 24).padStart(2, "0");
+    for (const [label, val, title] of [
+      ["tokens", tokens(total), total?.toLocaleString(locale())],
+      ["activeDays", total === null ? "--" : String(days), dateKey(period.start) + " – " + dateKey(period.end)],
+      ["dailyMean", tokens(mean)],
+      ["peakHour", peak === null ? "--" : hour(peak) + ":00–" + hour(peak+1) + ":00", t("peakHint")],
+    ]) {
+      const tile = element("div", "muted", t(label));
+      if (title) tile.title = title;
+      tile.append(element("strong", "", val));
+      summary.append(tile);
+    }
+    card.append(summary);
+  }
+
+  function renderUsageStats(period, records) {
+    const dates = dateKey(period.start) + (period.span > 1 ? " – " + dateKey(period.end) : "");
+    const card = section(t("usageStats"), element("span", "muted", dates));
     card.classList.add("stats-card", "local");
+    renderHighlights(card, period, records);
     const selector = element("div", "history-controls stats-controls");
     selector.setAttribute("role", "group");
-    selector.setAttribute("aria-label", t("weeklyStats"));
+    selector.setAttribute("aria-label", t("usageStats"));
     for (const id of ["hourlyActivity", "dailyTokens", "tokenBreakdown", "dailyCache"]) {
-      const button = element("button", "range", t(id));
+      const mode = period.span === 1 ? "byHour" : period.span > 371 ? "byMonth" : period.span > 60 ? "byWeek" : id;
+      const button = element("button", "range", t(id === "dailyTokens" ? mode : id));
       button.type = "button";
       button.dataset.usageChart = id;
       button.setAttribute("aria-pressed", String(id === usageChart));
@@ -1369,21 +1743,30 @@
     const plot = element("div", "stats-plot");
     card.append(plot);
     const now = Date.now();
-    const rows = weeklyRows(now);
+    heatPage = Math.min(heatPage, Math.floor((period.span - 1) / 7));
+    const rows = usageChart === "hourlyActivity" ? heatRows(period, records, heatPage) :
+      usageChart === "tokenBreakdown" ? [{records}] : timeBuckets(records, period);
+    if (usageChart === "hourlyActivity" && Number(selectedHour) >= rows.length * 24) selectedHour = "0";
     const formatDay = new Intl.DateTimeFormat(locale(), {month:"numeric", day:"numeric"}).format;
-    if (usageChart === "hourlyActivity") renderHeatmap(plot, rows, formatDay, now);
-    else if (usageChart === "dailyTokens") renderDailyTokens(plot, rows, formatDay);
+    if (usageChart === "hourlyActivity") renderHeatmap(plot, rows, formatDay, now, period);
+    else if (usageChart === "dailyTokens") renderDailyTokens(plot, rows, period);
     else if (usageChart === "tokenBreakdown") renderTokenBreakdown(plot, rows);
-    else renderDailyCache(plot, rows, formatDay);
+    else renderDailyCache(plot, rows, period);
     if (usageChart !== "tokenBreakdown") {
       const hint = usageChart === "hourlyActivity" ? "inspectHours" : usageChart === "dailyCache" ? "cacheFormula" : "inspectDays";
-      const detail = element("div", "muted stat-point-detail", t(hint));
+      const detail = element("div", "muted stat-point-detail", t(hint) + (period.span > 1 ? " · " + t("inspectPeriod") : ""));
       const showPoint = event => {
         const point = event.target.closest("[data-stat-point]");
         if (!point) return;
         detail.textContent = point.title;
+        if (event.type === "click" && point.dataset.openDay) {
+          const at = Number(point.dataset.openDay);
+          zoomDates(at, Number(point.dataset.openEnd) || localDay(at, 1));
+          return;
+        }
         if (event.type === "focusin" && point.classList.contains("stat-hour")) {
-          card.querySelector('.stat-hour[tabindex="0"]').tabIndex = -1;
+          const previous = card.querySelector('.stat-hour[tabindex="0"]');
+          if (previous) previous.tabIndex = -1;
           point.tabIndex = 0;
           selectedHour = point.dataset.statPoint;
         }
@@ -1404,6 +1787,126 @@
     return card;
   }
 
+  function modelSummary(records) {
+    const share = cacheShare(records);
+    const input = sumStatField(records, "input");
+    const cache = sumStatField(records, "cache");
+    const output = sumStatField(records, "output");
+    const total = sumStatField(records, "total");
+    const ratio = n => total > 0 && finite(n) ? " (" + percent(100*n/total) + ")" : "";
+    const allInput = finite(cache) && finite(input) ? input + cache : null;
+    return [t("inputTokens",true) + " " + tokens(allInput) + ratio(allInput),
+      t("outputTokens",true) + " " + tokens(output) + ratio(output),
+      t("dailyCache") + " " + percent(share === null ? null : share * 100)].join(" · ");
+  }
+
+  function rankList(card, list, key, rowBuilder) {
+    list.slice(0,5).forEach(data => card.append(rowBuilder(data)));
+    if (list.length <= 5) return;
+    const more = element("details");
+    more.dataset.detail = key;
+    more.append(element("summary", "muted", t("moreRows") + " (" + (list.length - 5) + ")"));
+    const scroll = element("div", "data-scroll");
+    function fill() {
+      if (!more.open || scroll.childElementCount) return;
+      list.slice(5).forEach(data => scroll.append(rowBuilder(data)));
+    }
+    more.open = Boolean(body.querySelector('details[data-detail="' + key + '"][open]'));
+    fill();
+    more.addEventListener("toggle", fill);
+    more.append(scroll);
+    card.append(more);
+  }
+
+  function renderRankings(data, singleDay) {
+    const card = section(t("rankModels"));
+    card.classList.add("stats-card");
+    if (!data.ready || !data.rows.length) {
+      card.append(element("div", "muted", t(!data.ready ? "loadingStats" : data.archived ? "archiveOnly" : "noHistory")));
+      return card;
+    }
+    const models = ranked(data.rows, "model");
+    const logged = models.reduce((sum, row) => sum + row.total, 0);
+    const notice = data.archived !== logged ? t("logGap") : t("logOnly");
+    card.append(element("div", "muted", notice + " · " + t("filterTip")));
+    rankList(card, models, "more-models", ({id, total, records}) => {
+      const name = prettyModel(id);
+      const button = statPoint("rank-row", name + " · " + modelSummary(records), "model-" + id);
+      button.setAttribute("aria-pressed", String(id === modelFilter));
+      const share = logged > 0 ? 100 * total / logged : null;
+      const track = element("div","track");
+      const fill = element("span");
+      fill.style.width = (share ?? 0) + "%";
+      track.append(fill);
+      button.append(element("span", "rank-name", name), element("span", "row-value", tokens(total) + " · " + percent(share)), track);
+      if (modelFilter === id) {
+        button.append(element("span", "muted", modelSummary(records)));
+        if (id) {
+          const sample = snapshot.modelSample;
+          const range = statsRange();
+          const ready = sample && !sample.pending && sample.model === id && sample.start === range.start && sample.end === range.end;
+          const speed = ready ? (finite(sample.speed) ? oneDecimal(sample.speed) + " tok/s" : "--") +
+            " · " + t("samples") + " " + sample.count : t("loadingStats");
+          const note = element("span","muted model-sample",t("sampledSpeed") + " " + speed);
+          note.title = t("sampleHint");
+          button.append(note);
+        }
+      }
+      button.addEventListener("click", () => {
+        modelFilter = modelFilter === id ? null : id;
+        render(true);
+        wakeMonitor();
+      });
+      return button;
+    });
+    const sessions = ranked(data.filtered, "id");
+    const group = element("div");
+    if (singleDay) {
+      card.firstElementChild.classList.add("group");
+      card.prepend(group);
+    } else card.append(group);
+    group.append(element("h2", singleDay ? "section-head" : "section-head group", t("rankSessions") + " · " + sessions.length));
+    if (modelFilter !== null) group.append(element("div", "muted", prettyModel(modelFilter)));
+    if (!sessions.length) group.append(element("div", "muted", t("noHistory")));
+    rankList(group, sessions, "more-sessions", ({total, records}) => {
+      const first = records[0];
+      const line = element("div", "rank-row");
+      const name = (first.child ? t("childTask") + " · " : "") + (first.title || t("sessionMissing"));
+      const detail = ranked(records, "model").map(entry => prettyModel(entry.id)).join(", ");
+      const title = element("span", "rank-name", name);
+      title.title = name + "\n" + detail + "\n" + modelSummary(records);
+      line.append(title, element("span", "row-value", tokens(total)));
+      return line;
+    });
+    const projects = ranked(data.filtered,"project").filter(group => group.id);
+    if (projects.length > 1) {
+      card.append(element("h2", "section-head group", t("projectModels")));
+      const palette = ["--usage-blue", "--quota-teal", "--local-gold", "--activity-coral", "--quiet"];
+      const shades = new Map(models.map(({id},i) => [id,i < palette.length ? "var(" + palette[i] + ")" :
+        "hsl(" + Math.round((i - palette.length) * 137.5 + 275) + " 54% 56%)"]));
+      rankList(card, projects, "more-projects", ({id, total, records}) => {
+        const line = element("div", "rank-row");
+        const bar = element("div", "project-split");
+        const detail = element("div", "muted");
+        for (const entry of ranked(records, "model")) {
+          const segment = element("span");
+          const marker = element("i");
+          segment.style.background = marker.style.background = shades.get(entry.id);
+          segment.style.flex = String(entry.total);
+          const label = element("span", "project-label");
+          const part = prettyModel(entry.id) + " " + tokens(entry.total);
+          segment.title = part;
+          label.append(marker,part);
+          bar.append(segment);
+          detail.append(label);
+        }
+        line.append(element("span", "rank-name", id), element("span", "row-value", tokens(total)), bar, detail);
+        return line;
+      });
+    }
+    return card;
+  }
+
   function renderYear(previous) {
     const now = Date.now();
     const start = localDay(now, -364);
@@ -1419,7 +1922,7 @@
       const caption = element("div", "subhead");
       const scroll = element("div", "year-scroll");
       const grid = element("div", "year-grid");
-      const detail = element("div", "muted stat-point-detail", t("inspectDays"));
+      const detail = element("div", "muted stat-point-detail", t("inspectPeriod"));
       const offset = (new Date(start).getDay() + 6) % 7;
       const months = new Intl.DateTimeFormat(locale(), {month:"short"});
       for (const [i, label] of (settings.language === "zh" ? ["一","三","五","日"] : ["M","W","F","S"]).entries()) {
@@ -1445,6 +1948,11 @@
         const point = event.target.closest(".stat-hour");
         if (!point) return;
         detail.textContent = point.title;
+        if (event.type === "click") {
+          const at = localDay(start, Number(point.dataset.statPoint.slice(5)));
+          zoomDates(at, localDay(at, 1), true);
+          return;
+        }
         if (event.type === "focusin") {
           grid.querySelector('[tabindex="0"]').tabIndex = -1;
           point.tabIndex = 0;
@@ -1486,6 +1994,18 @@
     const period = element("div", "history-controls period");
     period.setAttribute("role", "group");
     period.setAttribute("aria-label", t("period"));
+    if (priorPeriods.length) {
+      const back = statPoint("range", t("backRange"), "back-range");
+      back.textContent = "‹ " + t("backRange");
+      back.addEventListener("click", () => {
+        ({rangeDays, customDates, modelFilter, usageChart, heatPage, selectedHour} = priorPeriods.pop());
+        customOpen = false;
+        trendSelection = null;
+        render(true);
+        wakeMonitor();
+      });
+      period.append(back);
+    }
     for (const [days, label] of [[1, "dayRange"], [7, "weekRange"], [30, "monthRange"], [90, "quarterRange"],
       [180, "halfRange"], [365, "yearRange"], [0, "allRange"], [-1, "customRange"]]) {
       const button = element("button", "range", t(label));
@@ -1523,8 +2043,8 @@
         }
         customDates = result;
         rangeDays = -1;
-        trendSelection = null;
-        render(true);
+        priorPeriods.length = 0;
+        changePeriod();
         error.hidden = true;
       }
       apply.addEventListener("click", applyDates);
@@ -1540,12 +2060,12 @@
     return period;
   }
 
-  function renderTokenHistory(period, expanded) {
-    const points = historyTokens(snapshot.history || [], period);
+  function renderTokenHistory(period, expanded, records) {
+    const points = historyTokens(records, period);
     const amount = points.length ? points.reduce((sum, point) => sum + point[1], 0) : null;
     const number = element("span", "", tokens(amount));
     if (amount !== null) number.title = amount.toLocaleString(locale()) + " Token";
-    const tokenCard = section(t("tokens"), number);
+    const tokenCard = section(t("tokens") + (modelFilter !== null ? " · " + prettyModel(modelFilter) : ""), number);
     tokenCard.classList.add("usage");
     const grouping = period.span > 371 ? "groupedMonths" : period.span > 60 ? "groupedWeeks" : null;
     const dates = dateKey(period.start) + " – " + dateKey(period.end);
@@ -1599,9 +2119,10 @@
     const base = [settings.language, theme.hasAttribute("data-dark")];
     const period = rangeDays === -1 ? customDates : rangeDays;
     return [
-      [historyHour, statsRevision, usageChart],
-      [period, customOpen, customOpen ? localDay(historyHour) : null],
-      [historyHour, statsRevision, period],
+      [period, priorPeriods.length, customOpen, customOpen ? localDay(historyHour) : null],
+      [historyHour, statsRevision, period, usageChart, heatPage, modelFilter],
+      [historyHour, statsRevision, period, modelFilter, snapshot.modelSample],
+      [historyHour, statsRevision, period, modelFilter],
       [historyHour, quotaRevision, period, chartBucket, activeGroup()?.id, snapshot.quota?.stale,
         groups().map(group => [group.id, group.name, group.buckets.map(b => [b.id, b.name, b.windowHours])])],
       [localDay(historyHour), statsRevision],
@@ -1611,10 +2132,22 @@
   function renderHistory(details, keys) {
     // Updating the local log must not rebuild the quota canvas or close its selector.
     const layout = body.firstElementChild || body.appendChild(element("div", "stack"));
-    const period = historyPeriod(rangeDays, customDates, snapshot.history ?? [], Date.now());
+    const now = Date.now();
+    const history = snapshot.history ?? [];
+    const period = historyPeriod(rangeDays, customDates, history, now);
+    let current;
+    function readData() {
+      if (current) return current;
+      const archive = history.filter(row => row.time >= period.start && row.time <= period.end);
+      current = analyticsForRange(archive, snapshot.breakdown, statsRange(now), modelFilter);
+      current.archived = archive.reduce((sum, row) => sum + (row.total ?? 0), 0);
+      return current;
+    }
     const cards = [
-      renderUsageStats, renderPeriod,
-      () => renderTokenHistory(period, details.has("token")),
+      renderPeriod,
+      () => renderUsageStats(period, readData().records),
+      () => renderRankings(readData(), period.span === 1),
+      () => renderTokenHistory(period, details.has("token"), readData().records),
       () => renderQuotaHistory(period, details.has("quota")),
       renderYear,
     ];
@@ -1661,13 +2194,12 @@
       ring.title = remaining === null ? t("syncing") : t("refreshedIn") + " " + Math.ceil(remaining / 1000) + " " + t("seconds");
     }
     const visible = opened && activeTab === "overview" ? shadow : summary;
-    const current = snapshot.session;
-    if (current?.speedRunning && finite(current.turnStartedAt) && current.turnOutputTokens > 0) {
+    for (const value of visible.querySelectorAll("[data-live-speed]")) {
+      const current = scopedSession(value.dataset.liveSpeed);
+      if (!current?.speedRunning || !finite(current.turnStartedAt) || !(current.turnOutputTokens > 0)) continue;
       const ms = Date.now() - current.turnStartedAt;
       const caption = ms >= 1000 ? oneDecimal(current.turnOutputTokens * 1000 / ms) + " tok/s" : "--";
-      for (const value of visible.querySelectorAll("[data-live-speed]")) {
-        if (value.textContent !== caption) value.textContent = caption;
-      }
+      if (value.textContent !== caption) value.textContent = caption;
     }
     for (const value of visible.querySelectorAll("[data-reset-at]")) {
       const caption = resetEta(Number(value.dataset.resetAt));
@@ -1693,6 +2225,42 @@
   function setFooterNote(text) {
     footerNote.textContent = text;
     footerNote.title = text;
+  }
+
+  function refreshOverview() {
+    const q = snapshot.quota;
+    const structure = JSON.stringify([agentView,settings.language,snapshot.model || snapshot.session?.model,
+      snapshot.session?.agents?.count,!!snapshot.session,scopedSession(agentView)?.partial,
+      !!scopedSession(agentView),snapshot.totals?.archiveError,snapshot.activity,activeGroup()?.id,
+      !!q?.readAt,q?.stale,q?.error,!!(q?.stale || q?.error) && (retryQueued || q?.refreshing),
+      q?.previousReading,q?.credits?.days,quotaExtras().map(entry => entry.id),
+      groups().map(group => [group.id,group.name,group.buckets.map(b =>
+        [b.id,b.name,b.windowHours,finite(b.remaining),!!b.resetAt])])]);
+    const reuse = overviewStructure === structure && body.firstElementChild?.classList.contains("columns");
+    overviewStructure = structure;
+    if (!reuse) return false;
+    const entries = new Map(catalog().map(item => [item.id,item]));
+    const inputs = [...body.querySelectorAll("input[data-metric]")];
+    if (!inputs.every(input => entries.has(input.dataset.metric))) return false;
+    for (const input of inputs) {
+      const entry = entries.get(input.dataset.metric);
+      const node = input.closest(".row");
+      updateMetric(node,entry,node.querySelector(".row-value"));
+      const scheduled = node.querySelector(".timestamp");
+      if (scheduled && scheduled.textContent !== time(entry.resetAt)) {
+        scheduled.textContent = time(entry.resetAt);
+        scheduled.title = t("reset") + " · " + scheduled.textContent;
+      }
+      if (node.nextElementSibling?.classList.contains("track")) {
+        const track = node.nextElementSibling;
+        track.classList.toggle("low",entry.remaining <= .10);
+        track.firstElementChild.style.width = Math.max(0,Math.min(1,entry.remaining))*100 + "%";
+      }
+    }
+    const updated = body.querySelector(".last-sync");
+    const stamped = t("updated") + " · " + time(q?.readAt);
+    if (updated && updated.textContent !== stamped) updated.textContent = stamped;
+    return true;
   }
 
   function render(force = false) {
@@ -1724,12 +2292,15 @@
       const details = new Map([...body.querySelectorAll("details[open]")].map(item =>
         [item.dataset.detail, item.querySelector(".data-scroll")?.scrollTop ?? 0]));
       const scrolled = body.scrollTop;
-      if (activeTab !== "history" || !snapshot.stats || !historyKeys) {
+      const reused = activeTab === "overview" && refreshOverview();
+      if (!reused && (activeTab !== "history" || !snapshot.stats || !historyKeys)) {
         historyKeys = null;
         chartResize.disconnect();
         body.replaceChildren();
       }
-      if (activeTab === "overview") renderOverview();
+      if (activeTab === "overview") {
+        if (!reused) renderOverview();
+      }
       else if (activeTab === "history" && !snapshot.stats) body.append(element("p", "muted", t("loadingStats")));
       else if (activeTab === "history") renderHistory(details, keyData);
       else renderSettings();
@@ -1778,6 +2349,13 @@
     if (activeTab === "history") wakeMonitor();
   });
   body.addEventListener("click", event => {
+    const scope = event.target.closest("[data-agent-view]")?.dataset.agentView;
+    if (scope && scope !== agentView) {
+      agentView = scope;
+      render(true);
+      body.querySelector('[data-agent-view="' + scope + '"]')?.focus({preventScroll:true});
+      return;
+    }
     if (event.target.closest("[data-retry]")) {
       retryQueued = true;
       render(true);
@@ -1796,6 +2374,9 @@
     else {
       customOpen = false;
       rangeDays = Number(value);
+      priorPeriods.length = 0;
+      changePeriod();
+      return;
     }
     render(true);
   });
@@ -1880,6 +2461,24 @@
     return points;
   }
 
+  function mergeHours(history, key, patch) {
+    if (patch.replace) return patch.rows;
+    if (!history || key !== patch.base) return null;
+    if (!patch.rows.length && !patch.removed.length) return history;
+    const rows = new Map(history.map(row => [row.time,row]));
+    for (const time of patch.removed) rows.delete(time);
+    for (const row of patch.rows) rows.set(row.time,row);
+    return [...rows.values()].sort((a,b) => a.time-b.time);
+  }
+
+  function mergeBreakdown(previous, patch) {
+    const {key,start,end,rows,hours} = patch;
+    if (patch.replace) return {key,start,end,rows,hours};
+    if (!previous || previous.key !== patch.base) return null;
+    const merge = (list,delta) => list.slice(0,delta.first).concat(delta.add,list.slice(list.length-delta.tail));
+    return {key,start,end,rows:merge(previous.rows,rows),hours:merge(previous.hours,hours)};
+  }
+
   window[key] = {
     prepareContext(model) {
       setOpen(false);
@@ -1901,39 +2500,58 @@
     },
     getDemand() {
       const previous = snapshot.quotaHistory;
-      return {statsOpen: opened && activeTab === "history", needsStats: !snapshot.stats,
+      const statsOpen = opened && activeTab === "history";
+      return {statsOpen, needsStats: !snapshot.stats, statsKey:snapshot.statsKey,
+        statsRange:statsOpen ? statsRange() : null, statsModel:statsOpen ? modelFilter : null,
+        breakdownKey:snapshot.breakdown?.key,
         historySince: previous?.at(-1)?.time ?? null, historyEpoch: snapshot.quota?.accountEpoch ?? null,
         retry: retryQueued};
     },
     update(value) {
       if (!value || typeof value !== "object") return;
-      let {quotaHistory = [], stats, history} = snapshot;
+      let {quotaHistory = [], stats, history, statsKey, breakdown} = snapshot;
       if (snapshot.quota?.accountEpoch !== value.quota?.accountEpoch) {
         quotaHistory = [];
         chartBucket = null;
         trendSelection = null;
         quotaRevision++;
       }
-      const {quotaPatch, ...next} = value;
+      const {quotaPatch, hourPatch, breakdownPatch, ...next} = value;
       if (quotaPatch) {
         const {replace, from, points, blocks} = quotaPatch;
         quotaHistory = blocks ? readQuotaBlocks(blocks) : replace ? points :
           quotaHistory.filter(point => point.time >= from).concat(points);
         quotaRevision++;
       }
-      if (value.stats) {
+      if (hourPatch) {
+        history = mergeHours(history,statsKey,hourPatch);
+        statsKey = history ? hourPatch.key : null;
+        const from = localDay(Date.now(),-6);
+        stats = history?.filter(row => row.time >= from);
+        if (!history) wakeMonitor();
+        statsRevision++;
+      } else if (value.stats) {
         stats = value.stats;
         history = value.history;
         statsRevision++;
       }
+      if (breakdownPatch && opened && activeTab === "history") {
+        const {start,end} = statsRange();
+        if (breakdownPatch.start === start && breakdownPatch.end === end) {
+          breakdown = mergeBreakdown(breakdown,breakdownPatch);
+          statsRevision++;
+          if (!breakdown) wakeMonitor();
+        } else wakeMonitor();
+      }
       if (value.retryAcknowledged) retryQueued = false;
-      snapshot = {...next, stats, history, quotaHistory};
+      snapshot = {...next, stats, history, statsKey, breakdown, quotaHistory};
       expireQuota();
       render();
     },
     applySettings(value) {
       if (!value || typeof value !== "object") return;
       settings = normalizeSettings(value);
+      if (!opened) agentView = initialAgentView(settings);
       saveSettings();
     },
     getSettings() {

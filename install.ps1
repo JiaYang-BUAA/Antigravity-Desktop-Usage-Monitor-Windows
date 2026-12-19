@@ -29,6 +29,11 @@ foreach ($relative in $files) {
 }
 
 if ($fresh) {
+    # Allow older pinned launchers to discover this completed local install.
+    # The active version is recorded by its own launcher when first used.
+    if (!$SkipShortcut -and $InstallRoot -eq (Join-Path $env:LOCALAPPDATA 'Programs\AntigravityUsageMonitor')) {
+        [IO.File]::WriteAllText((Join-Path $destination '.update-ready'), $package.version)
+    }
     try {
         . (Join-Path $PSScriptRoot 'scripts\maintain-versions.ps1')
         Write-MonitorInstallReceipt -Directory $destination

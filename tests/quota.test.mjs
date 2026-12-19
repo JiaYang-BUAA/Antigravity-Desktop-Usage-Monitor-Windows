@@ -75,10 +75,30 @@ test('selects known pools and keeps unknown or mixed routing unresolved', () => 
   const choose = model => selectQuotaGroup(groups, model)?.id;
   assert.equal(choose('Gemini 4 Argon Medium'), 'gemini-argon-wtu');
   assert.equal(choose('Gemini 4 Neon High'), 'gemini');
+  assert.equal(choose('Gemini Helium Extra High'), 'gemini');
+  assert.equal(choose('gemini-helium-medium'), 'gemini');
+  assert.equal(choose('Gemini HeliumX'), undefined);
   assert.equal(choose('gemini-3.8-flash-high'), 'gemini');
   assert.equal(choose('claude-opus-5-5-medium'), '3p');
   assert.equal(choose('GPT-OSS 120B'), '3p');
   assert.equal(choose('Orchestrator'), undefined);
   assert.equal(choose('Gemini 5 Experiment'), undefined);
   assert.equal(selectQuotaGroup(groups.slice(0, 1), 'Gemini 4 Argon Medium'), null);
+});
+
+test('uses the desktop model list for new names, explicit variants and changes of pool', () => {
+  const payload = snapshot();
+  payload.response.groups[0].description = 'Models within this group: Gemini 4 Neon, Gemini Helium, Orchestrator (Neon), Gemini Future';
+  const { groups } = normalizeQuota(payload);
+  const choose = model => selectQuotaGroup(groups, model)?.id;
+  assert.equal(choose('Gemini Helium Extra High'), 'gemini');
+  assert.equal(choose('Gemini 4 Neon Extra High'), 'gemini');
+  assert.equal(choose('Orchestrator (Neon)'), 'gemini');
+  assert.equal(choose('Orchestrator'), undefined);
+  assert.equal(choose('Gemini Future 高'), 'gemini');
+  assert.equal(choose('Gemini Future Plus'), undefined);
+  groups[2].models = ['Gemini Helium'];
+  assert.equal(choose('Gemini Helium Extra High'), undefined);
+  groups[0].models = ['Gemini 4 Neon'];
+  assert.equal(choose('Gemini Helium Extra High'), 'gemini-argon-wtu');
 });

@@ -127,7 +127,34 @@ function Test-MonitorRunning([int]$OwnerId, [int]$DebugPort) {
     return $false
 }
 
-function Invoke-InstalledMaintenance($Worker, [string]$LogFile) {
+function Wait-MonitorHeartbeat($Worker, [int]$AppId, [long]$SinceMs) {
+    $file = Join-Path $state 'monitor-health.json'
+    $expected = Split-Path -Leaf (Split-Path -Parent $PSScriptRoot)
+    $last = 'worker-unconfirmed'
+    # A live process may still be waiting for a window or a composer. Do not
+    # infer a successful mount from an old worker's output or restart the app.
+    for ($attempt=0; $attempt -lt 19; $attempt++) {
+        if ($Worker.HasExited) { return 'worker-exited' }
+        try {
+            $health = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+            $now = [datetimeoffset]::UtcNow.ToUnixTimeMilliseconds()
+            if ($health.pid -eq $Worker.Id -and $health.appPid -eq $AppId -and
+                ($expected -notmatch '^\d+\.\d+\.\d+$' -or $health.version -ceq $expected) -and
+                [long]$health.at -ge [Math]::Max($SinceMs, $now - 15000) -and [long]$health.at -le $now) {
+                if ($health.state -cin 'mounted','quota-pending' -and [int]$health.windows -gt 0) {
+                    return $health.state
+                }
+                if ($health.state -cin 'waiting-desktop','waiting-window','waiting-composer','mount-failed','timeout') {
+                    $last = $health.state
+                }
+            }
+        } catch { Write-Verbose 'Waiting for monitor status.' }
+        if ($attempt -lt 18 -and $Worker.WaitForExit(250)) { return 'worker-exited' }
+    }
+    return $last
+}
+
+function Invoke-InstalledMaintenance($Worker) {
     $directory = Split-Path -Parent $PSScriptRoot
     $current = Split-Path -Leaf $directory
     $base = Join-Path $env:LOCALAPPDATA 'Programs\AntigravityUsageMonitor'
@@ -138,34 +165,41 @@ function Invoke-InstalledMaintenance($Worker, [string]$LogFile) {
         $_.Name -match '^\d+\.\d+\.\d+$' -and [version]$_.Name -lt [version]$current -and
         (Test-Path -LiteralPath (Join-Path $receipts "$($_.Name).json"))
     } | Sort-Object { [version]$_.Name } -Descending)
-    if ($older.Count -lt 2) { return }
+    if ($older.Count -lt 2 -or $Worker.HasExited) { return }
     # Keep the newest managed predecessor. Never adopt pre-receipt installs.
-    for ($attempt=0; $attempt -lt 12; $attempt++) {
-        if ($Worker.HasExited) { return }
-        if (Get-Content -LiteralPath $LogFile -Tail 8 | Where-Object { $_ -match '^windows=[1-9]' }) {
-            . (Join-Path $PSScriptRoot 'maintain-versions.ps1')
-            $null = Invoke-MonitorMaintenance -CurrentVersion $current -RollbackVersion $older[0].Name `
-                -Versions @($older.Name | Select-Object -Skip 1) -Apply -Compress
-            return
-        }
-        Start-Sleep -Milliseconds 400
-    }
+    . (Join-Path $PSScriptRoot 'maintain-versions.ps1')
+    $null = Invoke-MonitorMaintenance -CurrentVersion $current -RollbackVersion $older[0].Name `
+        -Versions @($older.Name | Select-Object -Skip 1) -Apply -Compress
 }
 
+function Write-RecoveryLog([string]$Event) {
+    Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) $Event" -ErrorAction SilentlyContinue
+}
+
+$recovering = [bool]$PreviousVersion
 try {
-    $appPath = Resolve-Antigravity
-    $recovering = [bool]$PreviousVersion
     if ($recovering) {
-        if ($LastSeenMs -le 0 -or [Math]::Abs([datetimeoffset]::UtcNow.ToUnixTimeMilliseconds() - $LastSeenMs) -gt 120000) { return }
+        if ($LastSeenMs -le 0 -or [Math]::Abs([datetimeoffset]::UtcNow.ToUnixTimeMilliseconds() - $LastSeenMs) -gt 120000) {
+            Write-RecoveryLog 'expired'
+            return
+        }
+        # The updater may remove the old exe for several seconds. Pin its
+        # exact path without resolving another installation during that gap.
+        if (![IO.Path]::IsPathFullyQualified($AntigravityExe) -or
+            [IO.Path]::GetFileName($AntigravityExe) -ne 'Antigravity.exe') { throw 'Invalid recovery path' }
+        $appPath = [IO.Path]::GetFullPath($AntigravityExe)
+        Write-RecoveryLog 'waiting'
         $since = [datetimeoffset]::FromUnixTimeMilliseconds($LastSeenMs).LocalDateTime.AddSeconds(-2)
         . (Join-Path $PSScriptRoot 'recover-update.ps1')
         $candidate = Wait-UpdateRestart $PreviousVersion $since
-        if (!$candidate) { return }
+        if (!$candidate) { Write-RecoveryLog 'no-matching-restart'; return }
+    } else {
+        $appPath = Resolve-Antigravity
     }
     try { $ownsMutex = $mutex.WaitOne(0) }
     catch [System.Threading.AbandonedMutexException] { $ownsMutex = $true }
     if (!$ownsMutex) {
-        if ($recovering) { return }
+        if ($recovering) { Write-RecoveryLog 'launcher-active'; return }
         Start-Process -FilePath (Resolve-Antigravity)
         return
     }
@@ -175,10 +209,10 @@ try {
     if ([version]$version -lt [version]'22.13.0') { throw '需要 Node.js 22.13 或更高版本。' }
     if ($recovering) {
         $replacement = Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
-        if (!$replacement -or $replacement.Path -ne $appPath) { return }
+        if (!$replacement -or $replacement.Path -ne $appPath) { Write-RecoveryLog 'replacement-changed'; return }
         if ($candidate.CommandLine -notmatch '(?:^|\s)--remote-debugging-port=0(?:\s|$)') {
             $result = Invoke-UpdateRecovery $candidate $replacement $since $PreviousVersion
-            Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) $result" -ErrorAction SilentlyContinue
+            Write-RecoveryLog $result
             if ($result -ne 'restart') { return }
         }
     }
@@ -207,6 +241,7 @@ try {
         } while ([datetime]::UtcNow -lt $deadline)
         if (!$port) { throw '未找到当前 Antigravity 主进程持有的本机调试端口。' }
         if (Test-MonitorRunning $appId $port) {
+            if ($recovering) { Write-RecoveryLog 'already-running' }
             if (!$recovering -and !$Console) { Start-Process -FilePath $appPath }
             return
         }
@@ -233,11 +268,17 @@ try {
                 $env:ANTIGRAVITY_MONITOR_APP = $appPath
                 $env:ANTIGRAVITY_MONITOR_VERSION = $appVersion
                 $arguments = @('--no-warnings', ('"' + $entry + '"'), "--port=$port", "--app-pid=$appId", '--detached')
+                $startedAt = [datetimeoffset]::UtcNow.ToUnixTimeMilliseconds()
                 $worker = Start-Process -FilePath $node -ArgumentList $arguments -WindowStyle Hidden -PassThru `
                     -RedirectStandardOutput $log -RedirectStandardError (Join-Path $state 'monitor-error.log')
                 if ($worker.WaitForExit(800)) { throw '监视器启动失败，请查看 monitor-error.log。' }
-                try { Invoke-InstalledMaintenance $worker $log }
-                catch { Write-Verbose 'Skipping optional monitor maintenance.' }
+                $status = Wait-MonitorHeartbeat $worker $appId $startedAt
+                if ($recovering -or $status -ne 'mounted') { Write-RecoveryLog $status }
+                if ($status -eq 'worker-exited') { throw '监视器启动后退出，请查看 monitor-error.log。' }
+                if ($status -in 'mounted','quota-pending') {
+                    try { Invoke-InstalledMaintenance $worker }
+                    catch { Write-Verbose 'Skipping optional monitor maintenance.' }
+                }
                 return
             }
             if ($LASTEXITCODE) { throw "监视器已退出。诊断记录位于 $log" }
@@ -264,13 +305,13 @@ try {
         if (!$replacement -or $replacement.Path -ne $appPath) { break }
         if ($candidate.CommandLine -match '(?:^|\s)--remote-debugging-port=0(?:\s|$)') { continue }
         $result = Invoke-UpdateRecovery $candidate $replacement $since $appVersion
-        Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) $result" -ErrorAction SilentlyContinue
+        Write-RecoveryLog $result
         if ($result -ne 'restart') { break }
     }
 }
 catch {
     if ($recovering) {
-        Add-Content -LiteralPath (Join-Path $state 'recovery.log') -Value "$(Get-Date -Format s) recovery-failed" -ErrorAction SilentlyContinue
+        Write-RecoveryLog "recovery-failed line=$($_.InvocationInfo.ScriptLineNumber)"
         exit 1
     }
     if ($Console) { Write-Error $_; exit 1 }

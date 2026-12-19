@@ -422,12 +422,141 @@ function varint(value) {
   return [...bytes, value];
 }
 
+function agentSchema(db, ids) {
+  db.exec("ALTER TABLE conversation_summaries ADD COLUMN nesting_depth INTEGER DEFAULT 0;" +
+    "ALTER TABLE conversation_summaries ADD COLUMN agent_name TEXT;" +
+    "ALTER TABLE conversation_summaries ADD COLUMN workspace_uris TEXT;" +
+    "ALTER TABLE conversation_summaries ADD COLUMN battle_id TEXT;");
+  const set = db.prepare("UPDATE conversation_summaries SET nesting_depth=?, agent_name='Example' WHERE conversation_id=?");
+  for (const [id, depth] of Object.entries(ids)) set.run(depth, id);
+}
+
+test("explicit agents recurse, filter inherited steps and use weighted counters and parallel time", async t => {
+  const { root, db, store } = await fixture(t);
+  const inherited = [row("USER_INPUT", 0, -10), reply(1, -9, {tool_calls:[{}]})];
+  const logs = {
+    main:[...inherited, reply(2,-2,{completed_at:time(-1)})],
+    child:[...inherited, row("SYSTEM_MESSAGE",2,-8), reply(3,-5,{input_tokens:50,cache_read_tokens:0,output_tokens:30})],
+    nested:[row("SYSTEM_MESSAGE",0,-6), reply(1,-3,{input_tokens:20,cache_read_tokens:180,output_tokens:60})],
+    fork:[...inherited, row("USER_INPUT",2,-4), reply(3,-1)],
+    battle:[row("SYSTEM_MESSAGE",0,-6), reply(1,-3)],
+    unknown:[row("SYSTEM_MESSAGE",0,-4), reply(1,-2)],
+  };
+  for (const [id, steps] of Object.entries(logs)) {
+    await transcript(root, id, steps);
+    summary(db, id, id, steps.length, {parent:id === "main" ? "" : id === "nested" ? "child" : "main"});
+  }
+  agentSchema(db, {child:1, nested:2, battle:1, unknown:2});
+  db.exec("UPDATE conversation_summaries SET battle_id='b' WHERE conversation_id='battle'");
+  await store.refresh();
+  const {main, children, combined, count} = store.snapshot("main", epoch).session.agents;
+  assert.equal(count, 2);
+  assert.equal(main.totalTokens, 210);
+  assert.equal(children.totalTokens, 340);
+  assert.equal(children.cacheRate, 180/250*100);
+  assert.equal(children.executionMs, 5 * minute);
+  assert.equal(children.turnOutputSpeed, 90 / 300);
+  assert.equal(children.lastTokens, 340);
+  assert.equal(combined.totalTokens, 550);
+  assert.equal(combined.executionMs, 9 * minute);
+  assert.equal(combined.cacheRate, 360/450*100);
+  assert.equal(combined.turnOutputSpeed, 100 / 540);
+  assert.equal(combined.lastTokens, 550);
+  assert.equal(combined.lastCacheRate, 360/450*100);
+  assert.equal(store.breakdown().rows.filter(r => r.child).reduce((n, r)=>n+r.total,0),340);
+  assert.equal(store.snapshot("fork", epoch).session.agents.count,0);
+  assert.equal(store.snapshot("fork", epoch).session.agents.children,null);
+});
+
+test("unattributed cross-turn work counts toward lifetime only, incomplete counters suppress rates", async t => {
+  const { root, db, store } = await fixture(t);
+  await transcript(root,"m",[row("USER_INPUT",0,-8), reply(1,-6), row("USER_INPUT",2,-3), reply(3,-1)]);
+  await transcript(root,"c",[row("SYSTEM_MESSAGE",0,-7), reply(1,-2,{cache_read_tokens:undefined})]);
+  summary(db,"m","Main",4);
+  summary(db,"c","Child",2,{parent:"m"});
+  agentSchema(db,{c:1});
+  await store.refresh();
+  const {main,children,combined} = store.snapshot("m",epoch).session.agents;
+  assert.equal(main.lastTokens,105);
+  assert.equal(children.totalTokens,15);
+  assert.equal(combined.totalTokens,225);
+  assert.equal(combined.cacheRate,null);
+  assert.equal(combined.lastTokens,null);
+  assert.equal(children.turnOutputSpeed,null);
+  assert.equal(combined.turnOutputSpeed,null);
+  const prior = store.breakdownRevision;
+  db.exec("UPDATE conversation_summaries SET agent_name=NULL WHERE conversation_id='c'");
+  await store.refresh();
+  assert.ok(store.breakdownRevision > prior);
+  assert.equal(store.snapshot("m",epoch).session.agents.count,0);
+  assert.ok(store.breakdown().rows.every(row=>!row.child));
+});
+
+test("model and session breakdown respects local dates, missing attribution and changes to titles", async t => {
+  const { root, db, store } = await fixture(t);
+  const logs = [reply(0,-1500), reply(1,-8), reply(2,-7,{model:"second"}),
+    row("CHECKPOINT",3,-5,{output_tokens:30}), reply(4,-2,{model:"second"})];
+  await transcript(root,"a",logs);
+  await transcript(root,"b",[reply(0,-6)]);
+  summary(db,"a","First",5);
+  summary(db,"b","Second",1);
+  agentSchema(db,{});
+  db.prepare("UPDATE conversation_summaries SET workspace_uris=? WHERE conversation_id='a'")
+    .run(JSON.stringify(["file:///C:/private/path/foo%20bar/"]));
+  await store.refresh();
+  const range = store.breakdown(epoch - 8 * minute, epoch - 2 * minute);
+  assert.equal(range, store.breakdown(epoch - 8 * minute, epoch - 2 * minute));
+  assert.equal(range.rows.length,4);
+  assert.equal(range.hours.length,3);
+  assert.equal(range.rows.find(r=>r.model===null).total,30);
+  assert.equal(range.rows.find(r=>r.model===null).cache,null);
+  assert.ok(range.rows.every(r=>r.day==="2026-11-20"));
+  assert.ok(range.rows.filter(r=>r.id==="a").every(r=>r.project==="foo bar"));
+  assert.equal(range.hours.find(r=>r.model?.startsWith("gemini")).total,210);
+  assert.doesNotMatch(JSON.stringify(range), /private|Synthetic response/);
+  const full = store.breakdown(), revision = store.revision;
+  assert.equal(full.rows.reduce((n,r)=>n+r.total,0),store.snapshot(null).totals.all);
+  assert.equal(full.hours.reduce((n,r)=>n+r.total,0),store.snapshot(null).totals.all);
+  db.exec("UPDATE conversation_summaries SET title='Updated' WHERE conversation_id='b'");
+  await store.refresh();
+  assert.equal(store.revision, revision);
+  assert.equal(store.breakdown().rows.find(r=>r.id==="b").title,"Updated");
+});
+
+test("priority scans follow visible, changed, running and related logs, with complete fallback", async t => {
+  const { root, db, store } = await fixture(t);
+  const ids = ["visible","sibling","running","changed","cold","fallback"];
+  for (const id of ids) {
+    await transcript(root,id,[reply(0,-4)]);
+    summary(db,id,id,1,{active:id==="running",parent:id==="sibling" ? "visible" : ""});
+  }
+  let now = 500;
+  t.mock.method(performance, "now", () => now);
+  const scan = () => store.refresh({activeIds:["visible","..","../outside"]});
+  await scan();
+  for (const id of ids) await transcript(root,id,[reply(0,-4), reply(1,-3)]);
+  summary(db,"changed","changed",2);
+  await scan();
+  for (const id of ids.slice(0,4)) assert.equal(store.snapshot(id,epoch).session.totalTokens,210,id);
+  assert.equal(store.snapshot("cold",epoch).session.totalTokens,105);
+  now += 30_001;
+  await scan();
+  assert.equal(store.snapshot("cold",epoch).session.totalTokens,210);
+  db.exec("DROP TABLE conversation_summaries");
+  await transcript(root,"fallback",[reply(0,-4), reply(1,-3), reply(2,-2)]);
+  await scan();
+  assert.equal(store.snapshot("fallback",epoch).session.totalTokens,315);
+});
+
 function message(field, bytes) {
   return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
 }
 
 function speedMetadata(output, { owner = "a", elapsed = 2, seconds = epoch / 1000, visible, thinking, response } = {}) {
-  const timestamp = value => [8, ...varint(value), 16, ...varint(200000000)];
+  const timestamp = value => {
+    const ms = Math.round(value * 1000) + 200;
+    return [8, ...varint(Math.floor(ms / 1000)), 16, ...varint((ms % 1000) * 1000000)];
+  };
   return Buffer.from([
     ...message(1, timestamp(seconds)),
     ...(visible == null ? [] : message(6, timestamp(seconds + visible))),
@@ -478,15 +607,51 @@ test("speed reads only the matching completed model step, retries a late DB row 
       speedMetadata(150, { seconds, elapsed: 0 }), Buffer.from([0xff, 0x80]),
     ]) {
       insert.run(2, invalid);
-      assert.equal(store.snapshot("a", now).session.lastOutputSpeed, null);
+      assert.equal(store.snapshot("a", now).session.lastOutputSpeed, 25, "invalid metadata cannot replace the prior valid rate");
       now += 6000;
     }
     insert.run(2, speedMetadata(150, { seconds, elapsed: 3 }));
     // A backwards clock correction must not block retries until wall time catches up.
-    assert.equal(store.snapshot("a", now - 60 * minute).session.lastOutputSpeed, 50);
+    assert.equal(store.snapshot("a", now - 60 * minute).session.lastOutputSpeed, (50 + 150) / (2 + 3));
   } finally {
     db.close();
   }
+});
+
+test("agent speed follows the current parent turn, with no stale rates when a prompt is queued", async t => {
+  const { root, db, store } = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const steps = new DatabaseSync(join(directory, "c.db"));
+  try {
+    steps.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const write = steps.prepare("INSERT INTO steps VALUES (?, ?)");
+    write.run(0, speedMetadata(0, {owner:"c", seconds:epoch/1000 - 60}));
+    write.run(1, speedMetadata(100, {owner:"c", seconds:epoch/1000 - 45,
+      visible:3, elapsed:5, response:100}));
+    await transcript(root,"m",[row("USER_INPUT",0,-2), reply(1,-0.5,{completed_at:time(-0.25)})]);
+    await transcript(root,"c",[row("SYSTEM_MESSAGE",0,-1), reply(1,-0.75,{output_tokens:100})]);
+    summary(db,"m","Main",2);
+    summary(db,"c","Child",2,{parent:"m"});
+    agentSchema(db,{c:1});
+    await store.refresh();
+    const first = store.snapshot("m",epoch).session.agents;
+    assert.equal(first.children.lastOutputSpeed,50);
+    assert.equal(first.children.firstTokenLatencyMs,18_000);
+    assert.equal(first.combined.lastOutputSpeed,50);
+    assert.equal(first.combined.firstTokenLatencyMs,null);
+    assert.equal(first.combined.turnOutputSpeed,105/105);
+    for (const nextIndex of [-1,2]) {
+      db.prepare("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING', last_user_input_step_index=? WHERE conversation_id='m'").run(nextIndex);
+      await store.refresh({activeIds:["m"]});
+      const queued = store.snapshot("m",epoch).session.agents;
+      assert.equal(queued.children.lastOutputSpeed,null);
+      assert.equal(queued.children.firstTokenLatencyMs,null);
+      assert.equal(queued.combined.lastOutputSpeed,null);
+      assert.equal(queued.combined.turnOutputSpeed,null);
+      assert.equal(queued.combined.totalTokens,first.combined.totalTokens);
+    }
+  } finally { steps.close(); }
 });
 
 test("visible response excludes thinking, first visibility is estimated and running averages include tools", async t => {
@@ -521,7 +686,7 @@ test("visible response excludes thinking, first visibility is estimated and runn
     await store.refresh();
     const done = store.snapshot("a", epoch + 10000).session;
     assert.equal(done.speedRunning, false);
-    assert.equal(done.lastOutputSpeed, 60);
+    assert.equal(done.lastOutputSpeed, (100 + 180) / (2 + 3));
     assert.equal(done.turnOutputSpeed, 600 / 125);
     assert.equal(done.firstTokenLatencyMs, 63000);
     assert.equal(store.snapshot("a", epoch + 99999).session.turnOutputSpeed, 600 / 125);
@@ -547,6 +712,41 @@ test("visible response excludes thinking, first visibility is estimated and runn
   }
 });
 
+test("short calls pool time and tokens, roll over after five, and reset across model and turn changes", async t => {
+  const { root, store } = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const db = new DatabaseSync(join(directory, "a.db"));
+  try {
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const insert = db.prepare("INSERT INTO steps VALUES (?, ?)");
+    const rows = [row("USER_INPUT", 0, -1)];
+    async function add(response, elapsed, model = "helium") {
+      const i = rows.length;
+      rows.push(reply(i, i, { output_tokens: response + 20, model }));
+      insert.run(i, speedMetadata(response + 20, { seconds: epoch / 1000 + i * 60,
+        visible: 1, elapsed: 1 + elapsed, thinking: 20, response }));
+      await transcript(root, "a", rows);
+      await store.refresh();
+      return store.snapshot("a", epoch + 20 * minute).session.lastOutputSpeed;
+    }
+    assert.equal(await add(30, 0.1), null);
+    assert.equal(await add(40, 0.4), 70 / 0.5);
+    assert.equal(await add(90, 1.5), 160 / 2);
+    assert.equal(await add(0, 1), 160 / 2);
+    await add(50, 0.5);
+    await add(60, 0.5);
+    assert.equal(await add(120, 1.1), (40 + 90 + 50 + 60 + 120) / 4);
+    assert.equal(await add(20, 0.2, "neon"), null);
+    assert.equal(await add(40, 0.3, "neon"), 120);
+    rows.push(row("USER_INPUT", rows.length, rows.length));
+    assert.equal(await add(10, 0.1, "neon"), null);
+    assert.equal(await add(20, 0.5, "neon"), 50);
+    // The latest rate survives a run of steps with no visible output.
+    for (let i = 0; i < 11; i++) assert.equal(await add(0, 0.1, "neon"), 50);
+  } finally { db.close(); }
+});
+
 test("invalid split, reversed timestamps and short intervals do not generate misleading rates", async t => {
   const { root, store } = await fixture(t);
   const directory = join(dirname(root), "conversations");
@@ -569,4 +769,41 @@ test("invalid split, reversed timestamps and short intervals do not generate mis
   } finally {
     steps.close();
   }
+});
+
+test("model speed pools only measured visible output in range, skips estimates and inherited records, and cancels", async t => {
+  const { root, db, store } = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const logs = Array.from({length:42}, (_,i)=>reply(i, i, {model:i === 1 ? "other" : "target", output_tokens:90}));
+  for (const id of ["a", "child"]) {
+    await transcript(root, id, logs);
+    summary(db,id,id,logs.length,{parent:id==="a" ? "" : "a"});
+    const steps = new DatabaseSync(join(directory, id+".db"));
+    try {
+      steps.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+      const write = steps.prepare("INSERT INTO steps VALUES (?, ?)");
+      for (const [i] of logs.entries()) {
+        const opts = {owner:id, seconds:epoch/1000+i*60, visible:1, elapsed:2, response:60, thinking:30};
+        if (i===2) opts.response = opts.thinking = undefined;
+        if (i===3) opts.owner = "different";
+        if (i===4) opts.thinking = 40;
+        if (i===5) opts.elapsed = 1.25;
+        if (i===6) opts.elapsed = 1.75;
+        if (i===7) { opts.thinking = 90; opts.response = 0; }
+        write.run(i, speedMetadata(90, opts));
+      }
+    } finally { steps.close(); }
+  }
+  await store.refresh();
+  const measured = (from,to) => store.modelSpeed("target", epoch + from*minute, epoch + to*minute);
+  assert.deepEqual(await measured(1,5), {speed:null, count:0});
+  assert.deepEqual(await measured(5,6), {speed:null, count:1});
+  assert.deepEqual(await measured(5,8), {speed:120, count:2});
+  assert.deepEqual(await store.modelSpeed("target"), {speed:37*60/36, count:37});
+  assert.deepEqual(await store.modelSpeed(null), {speed:null, count:0});
+  const controller = new AbortController();
+  const pending = store.modelSpeed("target", epoch, Infinity, controller.signal);
+  setImmediate(() => controller.abort());
+  await assert.rejects(pending, {name:"AbortError"});
 });
