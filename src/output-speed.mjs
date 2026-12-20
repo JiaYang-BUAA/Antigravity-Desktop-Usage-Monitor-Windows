@@ -106,24 +106,26 @@ function recentRate(valid) {
   return {speed: null, estimated: false};
 }
 
-function withStepQuery(directory, id, read) {
+function openStepQuery(directory, id) {
   let db;
   try {
     const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
     db = new DatabaseSync(join(directory, id + ".db"), { readOnly: true });
     const query = db.prepare("SELECT metadata FROM steps WHERE idx = ? AND length(metadata) <= 4194304");
-    return read(query);
+    return {query, close: () => db.close()};
   } catch {
-    return null;
-  } finally {
     db?.close();
+    return null;
   }
 }
 
 // Historical model comparisons require the visible token split. Mixing
 // whole-step legacy estimates here would bias models with more reasoning.
-export function readVisibleBatch(directory, id, steps) {
-  return withStepQuery(directory, id, query => {
+export function openVisibleReader(directory, id) {
+  const reader = openStepQuery(directory, id);
+  if (!reader) return null;
+  const {query, close} = reader;
+  function read(steps) {
     let tokens = 0, elapsed = 0, count = 0;
     for (const step of steps) {
       const sample = stepTimes(query, id, step);
@@ -133,13 +135,17 @@ export function readVisibleBatch(directory, id, steps) {
       count++;
     }
     return {tokens, elapsed, count};
-  });
+  }
+  return {read, close};
 }
 
 // Only read the visible turn's timing metadata. A missing latest row is
 // retried, but must not move the turn's end time back to a previous step.
 export function readTurnTimes(directory, id, { user, first, last, recent }) {
-  return withStepQuery(directory, id, query => {
+  const reader = openStepQuery(directory, id);
+  if (!reader) return null;
+  try {
+    const {query} = reader;
     const input = stepTimes(query, id, user);
     const earliest = stepTimes(query, id, first);
     const samples = [];
@@ -158,5 +164,9 @@ export function readTurnTimes(directory, id, { user, first, last, recent }) {
       ...recentRate(samples),
       retry: Boolean((first && !earliest) || (last && !latest)),
     };
-  });
+  } catch {
+    return null;
+  } finally {
+    reader.close();
+  }
 }

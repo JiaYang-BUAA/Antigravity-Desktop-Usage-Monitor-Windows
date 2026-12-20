@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { readTurnTimes, readVisibleBatch } from "./output-speed.mjs";
+import { readTurnTimes, openVisibleReader } from "./output-speed.mjs";
 
 const DEFAULT_ROOT = join(homedir(), ".gemini", "antigravity", "brain");
 const FULL_LOG = "transcript_full.jsonl";
@@ -675,6 +676,13 @@ function calendarDay(time) {
 // as the global counters. Never persist per-conversation attribution.
 function aggregateBreakdown(records, summaries, start, end) {
   const rows = [], hours = new Map();
+  const models = new Map(), days = new Map();
+  function add(target, input, cache, output) {
+    target.total += (input ?? 0) + (cache ?? 0) + (output ?? 0);
+    target.input = target.input === null || input === null ? null : target.input + input;
+    target.cache = target.cache === null || cache === null ? null : target.cache + cache;
+    target.output = target.output === null || output === null ? null : target.output + output;
+  }
   for (const [id, record] of records) {
     const summary = summaries.get(id);
     const byDay = new Map();
@@ -682,21 +690,32 @@ function aggregateBreakdown(records, summaries, start, end) {
       const {at, input, cache, output} = step;
       if (at === null || at < start || at >= end) continue;
       if (input === null && cache === null && output === null) continue;
-      const model = cleanTitle(step.model) || null;
-      const total = (input ?? 0) + (cache ?? 0) + (output ?? 0);
-      const day = calendarDay(at), time = localHour(at);
-      const dayKey = day + "|" + (model ?? ""), hourKey = time + "|" + (model ?? "");
-      if (!byDay.has(dayKey)) byDay.set(dayKey, {
-        day, id, title:cleanTitle(summary?.title).slice(0, 160), model,
-        project:summary?.project ?? "", child:summary?.child === true, total:0, input:0, cache:0, output:0,
-      });
-      if (!hours.has(hourKey)) hours.set(hourKey, {time, model, total:0, input:0, cache:0, output:0});
-      for (const target of [byDay.get(dayKey), hours.get(hourKey)]) {
-        target.total += total;
-        for (const field of ["input", "cache", "output"]) {
-          if (target[field] !== null) target[field] = step[field] === null ? null : target[field] + step[field];
-        }
+      // Only retain normalized names and date labels for this one aggregation.
+      let model = models.get(step.model);
+      if (model === undefined) {
+        model = cleanTitle(step.model) || null;
+        models.set(step.model, model);
       }
+      const time = localHour(at);
+      let day = days.get(time);
+      if (day === undefined) {
+        day = calendarDay(at);
+        days.set(time, day);
+      }
+      const dayKey = day + "|" + (model ?? ""), hourKey = time + "|" + (model ?? "");
+      let daily = byDay.get(dayKey);
+      if (!daily) {
+        daily = {day, id, title:cleanTitle(summary?.title).slice(0, 160), model,
+          project:summary?.project ?? "", child:summary?.child === true, total:0, input:0, cache:0, output:0};
+        byDay.set(dayKey, daily);
+      }
+      let hourly = hours.get(hourKey);
+      if (!hourly) {
+        hourly = {time, model, total:0, input:0, cache:0, output:0};
+        hours.set(hourKey, hourly);
+      }
+      add(daily, input, cache, output);
+      add(hourly, input, cache, output);
     }
     for (const row of byDay.values()) rows.push(Object.freeze(row));
   }
@@ -704,6 +723,21 @@ function aggregateBreakdown(records, summaries, start, end) {
     rows: Object.freeze(rows.sort((a, b) => b.day.localeCompare(a.day) || b.total - a.total)),
     hours: Object.freeze([...hours.values()].sort((a,b) => a.time - b.time).map(Object.freeze)),
   });
+}
+
+// SQLite may reuse WAL frames before Windows publishes a new mtime.
+// Only cache a stable, checkpointed file. A missing file, active journal
+// or failed stat must fall back to a fresh reader. No handles are cached.
+function speedStamp(file) {
+  try {
+    const options = {bigint:true, throwIfNoEntry:false};
+    const main = statSync(file,options);
+    if (!main || statSync(file + "-journal",options)) return null;
+    const wal = statSync(file + "-wal",options);
+    return wal?.size ? null : signature(main) + "/" + (wal ? signature(wal) : "");
+  } catch {
+    return null;
+  }
 }
 
 export class SessionStore {
@@ -717,6 +751,7 @@ export class SessionStore {
   #revision = 0;
   #breakdownRevision = 0;
   #breakdowns = new Map();
+  #speedBatches = new WeakMap();
   #nextFullScan = 0;
   #all = null;
   #timeZone;
@@ -826,8 +861,8 @@ export class SessionStore {
     return this.#breakdowns.get(key);
   }
 
-  // On demand only. Hold a stable set of normalized step references across
-  // scans and close each read-only database before yielding to other windows.
+  // One read-only statement per conversation, never a transaction across
+  // yields. The reader closes on success, cancellation and exceptions.
   async modelSpeed(model, start = -Infinity, end = Infinity, signal) {
     signal?.throwIfAborted();
     const wanted = cleanTitle(model);
@@ -837,26 +872,57 @@ export class SessionStore {
     let tokens = 0, elapsed = 0, count = 0, inspected = 0;
     for (const [id, steps] of records) {
       const batch = [];
-      for (let i = 0; i < steps.length; i++) {
-        const step = steps[i];
-        if (step.type === "PLANNER_RESPONSE" && step.done && step.output > 0 &&
-            step.at !== null && step.at >= start && step.at < end && cleanTitle(step.model) === wanted) {
-          batch.push(step);
+      let reader, stamp, cached;
+      const file = join(directory, id + ".db");
+      const pending = [];
+      try {
+        for (let i = 0; i < steps.length; i++) {
+          const step = steps[i];
+          if (step.type === "PLANNER_RESPONSE" && step.done && step.output > 0 &&
+              step.at !== null && step.at >= start && step.at < end && cleanTitle(step.model) === wanted) {
+            batch.push(step);
+          }
+          const flush = batch.length === 32 || (batch.length && i === steps.length - 1);
+          if (++inspected < 2048 && !flush) continue;
+          inspected = 0;
+          await yieldTurn();
+          signal?.throwIfAborted();
+          if (!flush) continue;
+          if (stamp === undefined) {
+            stamp = speedStamp(file);
+            const previous = this.#speedBatches.get(steps);
+            if (stamp && previous?.stamp === stamp) cached = previous.batches;
+            else if (previous) this.#speedBatches.delete(steps);
+          }
+          // Each immutable ownSteps array has unique indices. Exact index
+          // lists also distinguish partial batches on custom date boundaries.
+          const key = stamp && batch.map(item => item.index).join(",");
+          let sample = cached?.get(key);
+          if (!sample) {
+            reader ??= openVisibleReader(directory, id);
+            if (!reader) break;
+            sample = reader.read(batch);
+            // Never cache an incomplete result, e.g. a late metadata row.
+            if (stamp && sample.count === batch.length && pending.length < 32) pending.push([key,sample]);
+          }
+          batch.length = 0;
+          tokens += sample.tokens;
+          elapsed += sample.elapsed;
+          count += sample.count;
         }
-        const flush = batch.length === 32 || (batch.length && i === steps.length - 1);
-        if (++inspected < 2048 && !flush) continue;
-        inspected = 0;
-        await yieldTurn();
-        signal?.throwIfAborted();
-        if (!flush) continue;
-        const sample = readVisibleBatch(directory, id, batch);
-        batch.length = 0;
-        if (!sample) continue;
-        tokens += sample.tokens;
-        elapsed += sample.elapsed;
-        count += sample.count;
+      } finally {
+        reader?.close();
+      }
+      if (pending.length && stamp === speedStamp(file)) {
+        const batches = cached ?? new Map();
+        for (const [key, sample] of pending) {
+          if (batches.size >= 32) batches.delete(batches.keys().next().value);
+          batches.set(key,sample);
+        }
+        this.#speedBatches.set(steps,{stamp,batches});
       }
     }
+    signal?.throwIfAborted();
     return {speed:elapsed >= 500 && Number.isSafeInteger(tokens) ? tokens * 1000 / elapsed : null, count};
   }
 

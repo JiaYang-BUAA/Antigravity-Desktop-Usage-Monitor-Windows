@@ -807,3 +807,114 @@ test("model speed pools only measured visible output in range, skips estimates a
   setImmediate(() => controller.abort());
   await assert.rejects(pending, {name:"AbortError"});
 });
+
+test("model speed sees late WAL samples, split corrections and rewritten log rows", async t => {
+  const {root, store} = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const logs = Array.from({length:65}, (_,i) => reply(i, i, {model:"target", output_tokens:30}));
+  await transcript(root, "a", logs);
+  await store.refresh();
+  const steps = new DatabaseSync(join(directory, "a.db"));
+  try {
+    steps.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
+    const write = steps.prepare("INSERT OR REPLACE INTO steps VALUES (?, ?)");
+    const put = (i, response, thinking, elapsed = 2) => write.run(i, speedMetadata(30, {
+      seconds:epoch/1000 + i*60, visible:1, elapsed, response, thinking,
+    }));
+    for (const i of logs.keys()) if (i !== 32) put(i, 10, 20);
+    assert.deepEqual(await store.modelSpeed("target"), {speed:10, count:64});
+    // The mirror has not changed. Only the metadata producer has caught up.
+    put(32, 5, 25, 3);
+    assert.deepEqual(await store.modelSpeed("target"), {speed:645/66, count:65});
+    put(32, 5, 20, 3); // Invalid split, even though total output still agrees.
+    assert.deepEqual(await store.modelSpeed("target"), {speed:10, count:64});
+    put(32, 25, 5, 3);
+    assert.deepEqual(await store.modelSpeed("target"), {speed:665/66, count:65});
+    logs[0].output_tokens = 31;
+    logs[64].model = "second";
+    await transcript(root, "a", logs);
+    await store.refresh();
+    assert.deepEqual(await store.modelSpeed("target"), {speed:645/64, count:63});
+    assert.deepEqual(await store.modelSpeed("second"), {speed:10, count:1});
+  } finally { steps.close(); }
+});
+
+test("cancelled or failed model queries release their database and allow replacement", async t => {
+  const {rename} = await import("node:fs/promises");
+  const {root, store} = await fixture(t);
+  const directory = join(dirname(root), "conversations");
+  await mkdir(directory);
+  const path = join(directory, "a.db");
+  const logs = Array.from({length:97}, (_,i) => reply(i, i, {model:"target", output_tokens:40}));
+  await transcript(root, "a", logs);
+  await store.refresh();
+  const broken = new DatabaseSync(path);
+  broken.close(); // No steps table yet.
+  assert.deepEqual(await store.modelSpeed("target"), {speed:null, count:0});
+  await rename(path, path + ".incomplete");
+  function populate(response) {
+    const steps = new DatabaseSync(path);
+    try {
+      steps.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB); BEGIN");
+      const write = steps.prepare("INSERT INTO steps VALUES (?, ?)");
+      for (const i of logs.keys()) write.run(i, speedMetadata(40, {
+        seconds:epoch/1000 + i*60, visible:1, response, thinking:40-response,
+      }));
+      steps.exec("COMMIT");
+    } finally { steps.close(); }
+  }
+  populate(15);
+  const controller = new AbortController();
+  const pending = store.modelSpeed("target", epoch, Infinity, controller.signal);
+  setImmediate(() => controller.abort());
+  await assert.rejects(pending, {name:"AbortError"});
+  // Open SQLite handles block this operation on Windows. A new file with the
+  // same step IDs must never inherit samples from an interrupted request.
+  await rename(path, path + ".interrupted");
+  populate(25);
+  assert.deepEqual(await store.modelSpeed("target"), {speed:25, count:97});
+  await rename(path, path + ".complete");
+  assert.deepEqual(await store.modelSpeed("target"), {speed:null, count:0});
+});
+
+test("a cold history query prepares once per conversation and only reuses complete, unchanged batches", async t => {
+  const {root,store} = await fixture(t);
+  const directory = join(dirname(root),"conversations");
+  await mkdir(directory);
+  const path = join(directory,"a.db");
+  const logs = Array.from({length:97}, (_,i) => reply(i,i,{model:"target",output_tokens:40}));
+  await transcript(root,"a",logs);
+  await store.refresh();
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB); BEGIN");
+    const insert = db.prepare("INSERT INTO steps VALUES (?,?)");
+    for (const i of logs.keys()) {
+      insert.run(i,speedMetadata(40,{seconds:epoch/1000+i*60,visible:1,
+        response:i === 96 ? 30 : 10,thinking:i === 96 ? 10 : 30}));
+    }
+    db.exec("COMMIT");
+  } finally { db.close(); }
+  const prepare = t.mock.method(DatabaseSync.prototype, "prepare");
+  const expected = {speed:990/97,count:97};
+  assert.deepEqual(await store.modelSpeed("target"),expected);
+  assert.equal(prepare.mock.callCount(),1);
+  assert.deepEqual(await store.modelSpeed("target"),expected);
+  assert.equal(prepare.mock.callCount(),1);
+  assert.deepEqual(await store.modelSpeed("target",epoch+minute,epoch+33*minute),{speed:10,count:32});
+  assert.equal(prepare.mock.callCount(),2);
+  // Even a previously cached batch must be reread during a rollback journal.
+  await writeFile(path + "-journal", "");
+  assert.deepEqual(await store.modelSpeed("target"),expected);
+  assert.equal(prepare.mock.callCount(),3);
+  await rm(path + "-journal",{force:true});
+  assert.deepEqual(await store.modelSpeed("target"),expected);
+  assert.equal(prepare.mock.callCount(),4);
+  logs[0].output_tokens = 41;
+  await transcript(root,"a",logs);
+  await store.refresh();
+  assert.deepEqual(await store.modelSpeed("target"),{speed:980/96,count:96});
+  assert.deepEqual(await store.modelSpeed("target"),{speed:980/96,count:96});
+  assert.equal(prepare.mock.callCount(),6);
+});
